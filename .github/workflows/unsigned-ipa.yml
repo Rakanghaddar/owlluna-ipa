@@ -1,0 +1,122 @@
+name: Unsigned IPA
+
+# Builds the OFFICIAL OwlLuna source (owaisazmal/OwlLuna) into an unsigned .ipa
+# that you sign yourself in FlareStore. Nothing here needs secrets or an Apple account.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of owaisazmal/OwlLuna to build (main = newest, or a tag like v1.0.0-build.10)
+        default: main
+        required: true
+      keep_widgets:
+        description: Keep the Home Screen widgets extension (untick if FlareStore fails to install the IPA)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    name: Build unsigned IPA
+    # GitHub-hosted Xcode 27 image (free on public repos). The app uses iOS 27.1 APIs, so it needs Xcode 27.1 or newer.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Check out the official source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: owaisazmal/OwlLuna
+          ref: ${{ inputs.ref }}
+
+      - name: Pick Xcode
+        run: |
+          # The upstream workflows pin Xcode 27.2. Use it if present, otherwise the newest Xcode 27 on the image.
+          xcode=/Applications/Xcode_27.2.app
+          if [ ! -d "$xcode" ]; then
+            xcode=$(find /Applications -maxdepth 1 -name 'Xcode_27*.app' | sort -V | tail -n 1)
+          fi
+          echo "Using $xcode"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+
+      - name: Archive without signing
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          # Same command as the official Release workflow, plus the non-iCloud entitlements file,
+          # because a sideloading certificate can't carry the developer's iCloud container anyway.
+          xcodebuild archive \
+            -project OwlLuna.xcodeproj \
+            -scheme OwlLuna \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/OwlLuna.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            APP_ENTITLEMENTS=Config/OwlLuna.entitlements \
+            2>&1 | tee "$RUNNER_TEMP/archive.log" | grep -E "error:|warning: .*deprecated|\*\* ARCHIVE" || true
+          test -d "$RUNNER_TEMP/OwlLuna.xcarchive/Products/Applications/OwlLuna.app" || { echo "::error::The archive has no OwlLuna.app. See the archive-log artifact."; exit 1; }
+
+      - name: Turn the archive into an IPA
+        env:
+          KEEP_WIDGETS: ${{ inputs.keep_widgets }}
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/OwlLuna.xcarchive/Products/Applications/OwlLuna.app"
+          work="$RUNNER_TEMP/ipa"
+          app="$work/Payload/OwlLuna.app"
+          mkdir -p "$work/Payload"
+          # ditto keeps file modes (the executable bit), which a zip made on Windows would lose.
+          ditto "$src" "$app"
+          if [ "$KEEP_WIDGETS" != "true" ]; then
+            rm -rf "$app/PlugIns"
+          fi
+          rm -rf "$app/_CodeSignature" "$app/embedded.mobileprovision"
+
+          plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$2" 2>/dev/null || echo "?"; }
+          exe=$(plist CFBundleExecutable "$app/Info.plist")
+          test -x "$app/$exe" || { echo "::error::$exe is missing or not executable"; exit 1; }
+          version=$(plist CFBundleShortVersionString "$app/Info.plist")
+          build=$(plist CFBundleVersion "$app/Info.plist")
+          sha=$(git rev-parse --short HEAD)
+          name="OwlLuna-$version-build-$build-$sha-unsigned"
+
+          (cd "$work" && zip -qry -X "$RUNNER_TEMP/$name.ipa" Payload)
+          echo "IPA_NAME=$name" >> "$GITHUB_ENV"
+
+          {
+            echo "### $name.ipa"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Source | owaisazmal/OwlLuna @ \`$sha\` (${{ inputs.ref }}) |"
+            echo "| Version | $version (build $build) |"
+            echo "| Bundle ID | $(plist CFBundleIdentifier "$app/Info.plist") |"
+            echo "| Minimum iPadOS | $(plist MinimumOSVersion "$app/Info.plist") |"
+            echo "| App Group in Info.plist | $(plist OwlLunaAppGroup "$app/Info.plist") |"
+            if [ -d "$app/PlugIns" ]; then
+              for ext in "$app"/PlugIns/*.appex; do
+                echo "| Extension | $(basename "$ext"): $(plist CFBundleIdentifier "$ext/Info.plist") |"
+              done
+            else
+              echo "| Extension | none (widgets removed) |"
+            fi
+            echo "| IPA size | $(du -h "$RUNNER_TEMP/$name.ipa" | cut -f1) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.IPA_NAME }}
+          path: ${{ runner.temp }}/${{ env.IPA_NAME }}.ipa
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: archive-log
+          retention-days: 7
+          path: ${{ runner.temp }}/archive.log
