@@ -1,0 +1,1564 @@
+diff --git a/OwlLuna/Canvas/LetterBank.swift b/OwlLuna/Canvas/LetterBank.swift
+new file mode 100644
+index 0000000..62b6034
+--- /dev/null
++++ b/OwlLuna/Canvas/LetterBank.swift
+@@ -0,0 +1,180 @@
++import UIKit
++import PencilKit
++
++/// The writer's own letters, learned from words they wrote and spelled right. Each letter keeps its last few
++/// samples, drawn with their left edge at 0, sitting on the line at 0, and one unit tall for an ordinary letter.
++/// The most typical sample of a letter stands in for one written untypically, and for a letter a spelling fix brings in.
++@MainActor
++final class LetterBank {
++    static let shared = LetterBank()
++
++    private struct Sample: Codable {
++        var ink: Data
++        var feature: [UInt8]
++        var width: CGFloat
++        var added: Date
++        /// The first stroke's creation date, so the same letter isn't learned twice.
++        var stamp: Date?
++    }
++
++    private struct Typical {
++        var index: Int
++        var mean: CGFloat
++        var spread: CGFloat
++    }
++
++    private static let limit = 24
++    /// Fewer samples than this and a letter isn't swapped: there isn't enough to say what's typical.
++    static let enough = 5
++    private static let grid = 10
++
++    private var samples: [String: [Sample]] = [:]
++    private var typicals: [String: Typical] = [:]
++    private var strokesCache: [String: [PKStroke]] = [:]
++    private var loaded = false
++    private var saving: Task<Void, Never>?
++
++    private var url: URL? {
++        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("WritingAids", isDirectory: true).appendingPathComponent("letters.json")
++    }
++
++    private func load() {
++        guard !loaded else { return }
++        loaded = true
++        guard let url, let data = try? Data(contentsOf: url),
++              let decoded = try? JSONDecoder().decode([String: [Sample]].self, from: data) else { return }
++        samples = decoded
++    }
++
++    private func scheduleSave() {
++        saving?.cancel()
++        saving = Task { [weak self] in
++            try? await Task.sleep(for: .seconds(2))
++            guard !Task.isCancelled, let self, let url = self.url, let data = try? JSONEncoder().encode(self.samples) else { return }
++            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
++            try? data.write(to: url, options: .atomic)
++        }
++    }
++
++    /// How many letters have been learned, and of how many kinds.
++    var summary: (samples: Int, letters: Int) {
++        load()
++        return (samples.values.reduce(0) { $0 + $1.count }, samples.count)
++    }
++
++    func count(of letter: Character) -> Int {
++        load()
++        return samples[String(letter)]?.count ?? 0
++    }
++
++    func forgetAll() {
++        load()
++        samples = [:]
++        typicals = [:]
++        strokesCache = [:]
++        scheduleSave()
++    }
++
++    /// Learns a letter from strokes on a page: where its line is, where it starts and how tall the word's letters are.
++    func learn(_ letter: Character, strokes: [PKStroke], baseline: CGFloat, left: CGFloat, unit: CGFloat) {
++        guard letter.isLetter || letter.isNumber, unit > 1, !strokes.isEmpty else { return }
++        load()
++        let stamp = strokes.map(\.path.creationDate).min()
++        if let stamp, samples.values.contains(where: { $0.contains { $0.stamp == stamp } }) { return }
++        let normal = Self.normalising(baseline: baseline, left: left, unit: unit)
++        let placed = strokes.map { stroke -> PKStroke in
++            var stroke = stroke
++            stroke.transform = stroke.transform.concatenating(normal)
++            return stroke
++        }
++        let drawing = PKDrawing(strokes: placed)
++        let key = String(letter)
++        var list = samples[key] ?? []
++        list.append(Sample(ink: drawing.dataRepresentation(), feature: Self.feature(of: placed), width: drawing.bounds.maxX, added: .now, stamp: stamp))
++        if list.count > Self.limit { list.removeFirst(list.count - Self.limit) }
++        samples[key] = list
++        typicals[key] = nil
++        strokesCache[key] = nil
++        scheduleSave()
++    }
++
++    /// Whether these strokes are far from how the writer usually writes the letter. False when too little is known.
++    func isUntypical(_ letter: Character, strokes: [PKStroke], baseline: CGFloat, left: CGFloat, unit: CGFloat) -> Bool {
++        let key = String(letter)
++        guard let typical = typical(key), let list = samples[key], list.count >= Self.enough else { return false }
++        let normal = Self.normalising(baseline: baseline, left: left, unit: unit)
++        let placed = strokes.map { stroke -> PKStroke in
++            var stroke = stroke
++            stroke.transform = stroke.transform.concatenating(normal)
++            return stroke
++        }
++        let distance = Self.distance(Self.feature(of: placed), list[typical.index].feature)
++        return distance > typical.mean + 1.5 * typical.spread && distance > typical.mean * 1.3
++    }
++
++    /// The writer's most typical way of writing the letter, at one unit tall, sitting on 0 and starting at 0.
++    /// Falls back to the other case, made the right size, when only that is known.
++    func letter(_ letter: Character) -> (strokes: [PKStroke], width: CGFloat)? {
++        load()
++        if let found = typicalStrokes(String(letter)) { return found }
++        let other = letter.isUppercase ? letter.lowercased() : letter.uppercased()
++        guard other != String(letter), let found = typicalStrokes(other) else { return nil }
++        return found
++    }
++
++    private func typicalStrokes(_ key: String) -> (strokes: [PKStroke], width: CGFloat)? {
++        guard let typical = typical(key), let list = samples[key] else { return nil }
++        let sample = list[typical.index]
++        if let cached = strokesCache[key] { return (cached, sample.width) }
++        guard let drawing = try? PKDrawing(data: sample.ink), !drawing.strokes.isEmpty else { return nil }
++        strokesCache[key] = drawing.strokes
++        return (drawing.strokes, sample.width)
++    }
++
++    /// The sample closest to all the others, and how far the others usually are from it.
++    private func typical(_ key: String) -> Typical? {
++        load()
++        if let known = typicals[key] { return known }
++        guard let list = samples[key], !list.isEmpty else { return nil }
++        var best = 0, bestSum = Int.max
++        for i in list.indices {
++            let sum = list.indices.reduce(0) { $0 + Self.distance(list[i].feature, list[$1].feature) }
++            if sum < bestSum { (best, bestSum) = (i, sum) }
++        }
++        let distances = list.indices.filter { $0 != best }.map { CGFloat(Self.distance(list[best].feature, list[$0].feature)) }
++        let mean = distances.isEmpty ? 0 : distances.reduce(0, +) / CGFloat(distances.count)
++        let spread = distances.isEmpty ? 0 : sqrt(distances.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / CGFloat(distances.count))
++        let found = Typical(index: best, mean: mean, spread: spread)
++        typicals[key] = found
++        return found
++    }
++
++    // MARK: Shape
++
++    private static func normalising(baseline: CGFloat, left: CGFloat, unit: CGFloat) -> CGAffineTransform {
++        CGAffineTransform(translationX: -left, y: -baseline).concatenating(CGAffineTransform(scaleX: 1 / unit, y: 1 / unit))
++    }
++
++    /// Which cells of a small grid over the letter its ink passes through, the letter stretched to fill the grid.
++    private static func feature(of strokes: [PKStroke]) -> [UInt8] {
++        let points = strokes.flatMap { stroke in
++            stroke.path.interpolatedPoints(by: .parametricStep(0.1)).map { $0.location.applying(stroke.transform) }
++        }
++        var cells = [UInt8](repeating: 0, count: grid * grid)
++        guard let minX = points.map(\.x).min(), let maxX = points.map(\.x).max(),
++              let minY = points.map(\.y).min(), let maxY = points.map(\.y).max() else { return cells }
++        let side = max(maxX - minX, maxY - minY, 0.0001)
++        for point in points {
++            let x = min(Int((point.x - minX) / side * CGFloat(grid)), grid - 1)
++            let y = min(Int((point.y - minY) / side * CGFloat(grid)), grid - 1)
++            cells[y * grid + x] = 1
++        }
++        return cells
++    }
++
++    private static func distance(_ a: [UInt8], _ b: [UInt8]) -> Int {
++        guard a.count == b.count else { return Int(grid * grid) }
++        return zip(a, b).reduce(0) { $0 + ($1.0 == $1.1 ? 0 : 1) }
++    }
++}
+diff --git a/OwlLuna/Canvas/PageStack.swift b/OwlLuna/Canvas/PageStack.swift
+index b0a4e1a..cacc637 100644
+--- a/OwlLuna/Canvas/PageStack.swift
++++ b/OwlLuna/Canvas/PageStack.swift
+@@ -75,6 +75,11 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
+     private var unreadWriting: [UUID: Set<Date>] = [:]
+     /// The wait for the pen to rest and the reading after it. Writing that goes on cancels it.
+     private var typingTimer: Task<Void, Never>?
++    /// Writing waiting for the Writing Aids, by page: its strokes' creation dates.
++    fileprivate var aidWaiting: [UUID: Set<Date>] = [:]
++    fileprivate var aidTimer: Task<Void, Never>?
++    fileprivate var aidRunning = false
++    fileprivate var spellIssues: [SpellIssue] = []
+     private var lastTyped: InkTyping.Last?
+     private let laser = LaserTrailView()
+     private lazy var laserGesture = UILongPressGestureRecognizer(target: self, action: #selector(pointLaser))
+@@ -688,6 +693,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
+             if let canvas = slot.canvas { place(canvas, in: slot) }
+             slot.layoutItems(scale: bakedScale)
+             showFind(in: slot)
++            showSpell(in: slot)
+         }
+         showSelection()
+         inkLasso?.scale = bakedScale
+@@ -801,7 +807,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
+     /// What the tool tray takes of the foot of the view while it shows: itself, the gap under it and what it stands on,
+     /// the home indicator's margin or the zoom window.
+     private var toolsObscured: CGFloat {
+-        guard session.showsToolTray, !session.toolsInRail else { return 0 }
++        guard session.showsToolTray, !session.toolsInRail, session.trayAtFoot else { return 0 }
+         return ToolTray.height + ToolTray.gap + max(view.safeAreaInsets.bottom, zoomPanel.map { view.bounds.maxY - $0.frame.minY } ?? 0)
+     }
+ 
+@@ -1005,6 +1011,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
+             syncItems(in: slot)
+         }
+         showFind(in: slot)
++        showSpell(in: slot)
+         return slot
+     }
+ 
+@@ -1191,6 +1198,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
+         let typing = noteWriting(on: canvas, pageID: id, before: before)
+         let snapped = typing || canvas === zoomCanvas ? nil : shape(of: drawn, on: canvas, rest: rest)
+         if !typing, snapped == nil { smooth(drawn, on: canvas) }
++        if !typing, snapped == nil, canvas !== zoomCanvas { noteForWritingAids(drawn, on: canvas, pageID: id) }
++        pruneSpellIssues(onPage: id, ink: canvas.ink)
+         document.canvasDidChangeInk(id, to: canvas.ink)
+         BenchProbes.strokeEnded(document.loadedInk(id)?.strokes.last, file: document.package.inkURL(id))
+         mirrorInk(from: canvas, pageID: id)
+@@ -4481,3 +4490,344 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
+         trackInkDrag()
+     }
+ }
++
++// MARK: Writing Aids
++
++extension PageStackController {
++    /// A stroke of a pen waits for the Writing Aids, which look at it once the pen has rested.
++    fileprivate func noteForWritingAids(_ drawn: PKStroke?, on canvas: PageCanvasView, pageID: UUID) {
++        guard WritingAids.anyOn, WritingAids.live, let drawn, PencilGestures.writes(canvas.tool), !canvas.rulerIsOut,
++              !document.isReadOnly, !toolbox.typesHandwriting else { return }
++        aidWaiting[pageID, default: []].insert(drawn.path.creationDate)
++        scheduleWritingAids()
++    }
++
++    fileprivate func scheduleWritingAids() {
++        aidTimer?.cancel()
++        aidTimer = Task { [weak self] in
++            try? await Task.sleep(for: .seconds(WritingAids.pause))
++            guard !Task.isCancelled, let self else { return }
++            await self.runWaitingAids()
++        }
++    }
++
++    private func runWaitingAids() async {
++        // Never while a pen is on the page or a run is still going: it waits for the next rest.
++        if aidRunning || slots.values.contains(where: { $0.canvas?.isInUse == true }) { return scheduleWritingAids() }
++        let waiting = aidWaiting
++        aidWaiting = [:]
++        guard !waiting.isEmpty, WritingAids.anyOn else { return }
++        aidRunning = true
++        for (pageID, stamps) in waiting { await applyWritingAids(onPage: pageID, only: stamps) }
++        aidRunning = false
++    }
++
++    /// Reads, spell checks, swaps untypical letters and tidies the writing on a page, or just the strokes in `stamps`,
++    /// as one undo step. With `learnOnly` it only learns the writer's letters and changes nothing.
++    /// Anything that can't be read as writing is left exactly as it was.
++    @discardableResult
++    fileprivate func applyWritingAids(onPage pageID: UUID, only stamps: Set<Date>?, learnOnly: Bool = false, ink given: PKDrawing? = nil) async -> Bool {
++        let spell = WritingAids.spellCheck && !learnOnly, tidy = WritingAids.tidy && !learnOnly, best = WritingAids.bestLetters && !learnOnly
++        guard let ink = given ?? document.loadedInk(pageID), let page = pages.first(where: { $0.id == pageID }) else { return false }
++        let strokes = ink.strokes
++        let chosen = strokes.indices.filter { i in
++            (stamps?.contains(strokes[i].path.creationDate) ?? true) && ![PKInk.InkType.marker, .watercolor, .crayon].contains(strokes[i].ink.inkType)
++        }
++        guard !chosen.isEmpty else { return false }
++        // Grouping counts in `chosen`; from here on, indices are into `strokes`.
++        let lines = WritingAids.group(chosen.map { strokes[$0].renderBounds }).map { line in
++            WritingAids.Line(words: line.words.map { word in
++                WritingAids.Word(clusters: word.clusters.map { WritingAids.Cluster(members: $0.members.map { chosen[$0] }, bounds: $0.bounds) })
++            })
++        }
++        let words = lines.flatMap(\.words)
++        guard !words.isEmpty else { return false }
++        let readings = await WritingAids.read(words.map { word in PKDrawing(strokes: word.members.map { strokes[$0] }) })
++
++        if !learnOnly {
++            // Writing went on, or the page changed, while it was being read: it waits for the next rest.
++            guard !document.isReadOnly, let now = document.loadedInk(pageID), now.strokes.count == strokes.count,
++                  zip(now.strokes, strokes).allSatisfy({ $0.path.creationDate == $1.path.creationDate && $0.transform == $1.transform }) else {
++                if let stamps {
++                    aidWaiting[pageID, default: []].formUnion(stamps)
++                    scheduleWritingAids()
++                }
++                return false
++            }
++        }
++
++        let bank = LetterBank.shared
++        var texts: [[Character]?] = []
++        var isText: [Bool] = []
++        var wrong: [(word: Int, read: String, found: (word: String, suggestions: [String]))] = []
++        for (k, word) in words.enumerated() {
++            let guesses = k < readings.count ? readings[k] : []
++            let read = guesses.first ?? ""
++            let characters = Array(read.filter { !$0.isWhitespace })
++            let letters = characters.filter(\.isLetter).count
++            texts.append(characters.isEmpty ? nil : characters)
++            isText.append(letters >= 2 || (letters == 1 && characters.count == 1 && word.clusters.count == 1))
++            guard letters >= 1 else { continue }
++            if let found = WritingAids.misspelling(guesses) {
++                if spell { wrong.append((k, read, found)) }
++            } else if characters.count == word.clusters.count, WritingAids.core(read).count >= 2 {
++                // Read letter for letter and spelled right: its letters are learned.
++                let base = WritingAids.baseline(of: word, text: characters), unit = word.unit
++                for (cluster, character) in zip(word.clusters, characters) where character.isLetter || character.isNumber {
++                    bank.learn(character, strokes: cluster.members.map { strokes[$0] }, baseline: base, left: cluster.bounds.minX, unit: unit)
++                }
++            }
++        }
++        if learnOnly { return true }
++
++        var date = Date()
++        var changed = false
++        // What stands for each letter of each word, from its own strokes to start with.
++        var outputs: [[[PKStroke]]] = words.map { $0.clusters.map { $0.members.map { strokes[$0] } } }
++
++        if best {
++            for (k, word) in words.enumerated() {
++                guard isText[k], let characters = texts[k], characters.count == word.clusters.count else { continue }
++                let base = WritingAids.baseline(of: word, text: characters), unit = word.unit
++                for (c, cluster) in word.clusters.enumerated() {
++                    let character = characters[c]
++                    guard character.isLetter, bank.count(of: character) >= LetterBank.enough,
++                          bank.isUntypical(character, strokes: outputs[k][c], baseline: base, left: cluster.bounds.minX, unit: unit),
++                          let typical = bank.letter(character) else { continue }
++                    let ink = outputs[k][c].first?.ink
++                    let place = CGAffineTransform(scaleX: unit, y: unit).concatenating(CGAffineTransform(translationX: cluster.bounds.minX, y: base))
++                    outputs[k][c] = typical.strokes.map { stroke in
++                        date = date.addingTimeInterval(0.001)
++                        return WritingAids.fresh(stroke, ink: ink, transform: stroke.transform.concatenating(place), date: date)
++                    }
++                    changed = true
++                }
++            }
++        }
++
++        if tidy {
++            let rules = WritingAids.rules(for: page)
++            var first = 0
++            for line in lines {
++                let indices = Array(first..<(first + line.words.count))
++                first += line.words.count
++                let textWords = indices.filter { isText[$0] }
++                guard !textWords.isEmpty else { continue }
++                let textLine = WritingAids.Line(words: textWords.map { words[$0] })
++                var byIndex: [Int: PKStroke] = [:]
++                for member in textLine.words.flatMap(\.members) { byIndex[member] = strokes[member] }
++                let moves = WritingAids.tidy(textLine, strokes: byIndex, texts: textWords.map { texts[$0] }, rules: rules)
++                for (n, w) in textWords.enumerated() where n < moves.count {
++                    let unit = words[w].unit
++                    // A change that would carry a letter far is a sign the writing wasn't understood: the word is left.
++                    let far = zip(words[w].clusters, moves[n]).contains { cluster, move in
++                        let moved = cluster.bounds.applying(move)
++                        return hypot(moved.midX - cluster.bounds.midX, moved.midY - cluster.bounds.midY) > max(unit * 1.5, 4)
++                    }
++                    guard !far else { continue }
++                    for (c, move) in moves[n].enumerated() where c < outputs[w].count && !move.isIdentity {
++                        outputs[w][c] = outputs[w][c].map { stroke in
++                            var stroke = stroke
++                            stroke.transform = stroke.transform.concatenating(move)
++                            return stroke
++                        }
++                        changed = true
++                    }
++                }
++            }
++        }
++
++        if changed {
++            var standIn: [Int: [PKStroke]] = [:]
++            var skipped: Set<Int> = []
++            for (k, word) in words.enumerated() {
++                for (c, cluster) in word.clusters.enumerated() {
++                    let members = cluster.members.sorted()
++                    guard let lead = members.first else { continue }
++                    standIn[lead] = outputs[k][c]
++                    skipped.formUnion(members.dropFirst())
++                }
++            }
++            var result: [PKStroke] = []
++            for (i, stroke) in strokes.enumerated() {
++                if let replacement = standIn[i] { result += replacement } else if !skipped.contains(i) { result.append(stroke) }
++            }
++            guard document.updateInk([pageID: PKDrawing(strokes: result)], actionName: String(localized: "Tidy Handwriting")) else { return false }
++        }
++
++        let processed = Set(chosen.map { strokes[$0].path.creationDate })
++        var issues = spellIssues.filter { $0.pageID != pageID || $0.stamps.isDisjoint(with: processed) }
++        for item in wrong {
++            let written = outputs[item.word].flatMap { $0 }
++            issues.append(SpellIssue(pageID: pageID, stamps: Set(written.map(\.path.creationDate)), rect: PKDrawing(strokes: written).bounds,
++                                     read: item.read, word: item.found.word, suggestions: item.found.suggestions))
++        }
++        setSpellIssues(issues)
++        return true
++    }
++
++    // MARK: Spelling
++
++    fileprivate func setSpellIssues(_ issues: [SpellIssue]) {
++        spellIssues = issues
++        session.spellIssues = issues
++        for slot in slots.values { showSpell(in: slot) }
++    }
++
++    /// A marked word that was erased or rewritten loses its mark.
++    fileprivate func pruneSpellIssues(onPage pageID: UUID, ink: PKDrawing) {
++        guard spellIssues.contains(where: { $0.pageID == pageID }) else { return }
++        let dates = Set(ink.strokes.map(\.path.creationDate))
++        let kept = spellIssues.filter { $0.pageID != pageID || $0.stamps.isSubset(of: dates) }
++        if kept.count != spellIssues.count { setSpellIssues(kept) }
++    }
++
++    fileprivate func showSpell(in slot: PageSlotView) {
++        let rects = slot.card == nil ? spellIssues.filter { $0.pageID == slot.page.id }.map(\.rect) : []
++        guard !rects.isEmpty else {
++            slot.spellView?.removeFromSuperview()
++            slot.spellView = nil
++            return
++        }
++        let view = slot.spellView ?? SpellMarkView()
++        if view.superview !== slot { slot.addSubview(view) }
++        slot.bringSubviewToFront(view)
++        view.frame = slot.bounds
++        view.show(rects, scale: bakedScale)
++        slot.spellView = view
++    }
++
++    /// Writes the word as it should be spelled: the letters that were right stay as written, the others come from the
++    /// writer's own letters. When that can't be done, the word becomes typed text in the same place.
++    func fixSpelling(_ issue: SpellIssue, with wanted: String) {
++        defer { setSpellIssues(spellIssues.filter { $0.id != issue.id }) }
++        guard !document.isReadOnly, let ink = document.loadedInk(issue.pageID), let page = pages.first(where: { $0.id == issue.pageID }) else { return }
++        let strokes = ink.strokes
++        let members = strokes.indices.filter { issue.stamps.contains(strokes[$0].path.creationDate) }
++        guard !members.isEmpty else { return }
++        let clusters = WritingAids.group(members.map { strokes[$0].renderBounds }).flatMap { $0.words.flatMap(\.clusters) }
++            .map { WritingAids.Cluster(members: $0.members.map { members[$0] }, bounds: $0.bounds) }
++        let read = issue.read.trimmingCharacters(in: .whitespacesAndNewlines)
++        let lead = String(read.prefix { !$0.isLetter && !$0.isNumber })
++        let trail = String(String(read.reversed()).prefix { !$0.isLetter && !$0.isNumber }.reversed())
++        let whole = lead + wanted + trail
++        let readCharacters = Array(read.filter { !$0.isWhitespace })
++        let covered = Set(clusters.flatMap(\.members)).count == members.count
++        let action = String(localized: "Fix Spelling")
++
++        if covered, clusters.count == readCharacters.count,
++           let rebuilt = rebuild(clusters, read: readCharacters, wanted: Array(whole.filter { !$0.isWhitespace }), strokes: strokes) {
++            let inWord = Set(members)
++            var result: [PKStroke] = []
++            var placed = false
++            for (i, stroke) in strokes.enumerated() {
++                if inWord.contains(i) {
++                    if !placed { result += rebuilt; placed = true }
++                } else {
++                    result.append(stroke)
++                }
++            }
++            if document.updateInk([issue.pageID: PKDrawing(strokes: result)], actionName: action) {
++                UIImpactFeedbackGenerator(style: .light).impactOccurred()
++                AccessibilityNotification.Announcement(String(localized: "Corrected to \(wanted)")).post()
++            }
++            return
++        }
++
++        // Typed text where the word was, as Handwriting to Text would set it.
++        let written = members.map { strokes[$0] }
++        let bounds = PKDrawing(strokes: written).bounds
++        guard document.updateInk([issue.pageID: PKDrawing(strokes: strokes.filter { !issue.stamps.contains($0.path.creationDate) })], actionName: action) else { return }
++        document.updateItems(onPage: issue.pageID, actionName: action) { items in
++            var item = InkText.box(for: whole, replacing: bounds, pageSize: page.size)
++            if case .text(var box) = item.content, let colour = written.first?.ink.color {
++                box.tint = InkTyping.tint(for: colour)
++                item.content = .text(box)
++            }
++            items.append(item)
++        }
++        UIImpactFeedbackGenerator(style: .light).impactOccurred()
++        AccessibilityNotification.Announcement(String(localized: "Corrected to \(wanted), as text")).post()
++    }
++
++    private func rebuild(_ clusters: [WritingAids.Cluster], read: [Character], wanted: [Character], strokes: [PKStroke]) -> [PKStroke]? {
++        let word = WritingAids.Word(clusters: clusters)
++        let unit = word.unit, base = WritingAids.baseline(of: word, text: read)
++        guard unit > 1, let firstCluster = clusters.first, let firstMember = firstCluster.members.first else { return nil }
++        let gaps = zip(clusters, clusters.dropFirst()).map { max($1.bounds.minX - $0.bounds.maxX, 0) }
++        let gap = gaps.isEmpty ? unit * 0.15 : max(WritingAids.median(gaps), unit * 0.08)
++        let ink = strokes[firstMember].ink
++        var cursor = firstCluster.bounds.minX
++        var date = Date()
++        var result: [PKStroke] = []
++        for piece in WritingAids.pieces(from: read, to: wanted) {
++            switch piece {
++            case .kept(let i):
++                let cluster = clusters[i]
++                let move = CGAffineTransform(translationX: cursor - cluster.bounds.minX, y: 0)
++                result += cluster.members.sorted().map { index in
++                    var stroke = strokes[index]
++                    stroke.transform = stroke.transform.concatenating(move)
++                    return stroke
++                }
++                cursor += cluster.bounds.width + gap
++            case .letter(let character):
++                guard character.isLetter || character.isNumber else { continue }
++                guard let glyph = LetterBank.shared.letter(character) else { return nil }
++                let place = CGAffineTransform(scaleX: unit, y: unit).concatenating(CGAffineTransform(translationX: cursor, y: base))
++                for stroke in glyph.strokes {
++                    date = date.addingTimeInterval(0.001)
++                    result.append(WritingAids.fresh(stroke, ink: ink, transform: stroke.transform.concatenating(place), date: date))
++                }
++                cursor += glyph.width * unit + gap
++            }
++        }
++        return result.isEmpty ? nil : result
++    }
++
++    func dismissSpelling(_ issue: SpellIssue, learning: Bool) {
++        if learning { UITextChecker.learnWord(issue.word) }
++        setSpellIssues(spellIssues.filter { $0.id != issue.id && !(learning && $0.word.lowercased() == issue.word.lowercased()) })
++    }
++
++    // MARK: From the menu
++
++    func runWritingAids(onPage index: Int) {
++        guard pages.indices.contains(index), WritingAids.anyOn, !document.isReadOnly, !aidRunning else { return }
++        let id = pages[index].id
++        Task { [weak self] in
++            guard let self else { return }
++            aidRunning = true
++            session.writingAidsWorking = true
++            await applyWritingAids(onPage: id, only: nil)
++            session.writingAidsWorking = false
++            aidRunning = false
++        }
++    }
++
++    func learnHandwriting() {
++        guard !aidRunning else { return }
++        let ids = pages.map(\.id)
++        Task { [weak self] in
++            guard let self else { return }
++            aidRunning = true
++            session.writingAidsWorking = true
++            for id in ids {
++                let ink = await document.ink(id)
++                await applyWritingAids(onPage: id, only: nil, learnOnly: true, ink: ink)
++            }
++            session.writingAidsWorking = false
++            aidRunning = false
++            let learned = LetterBank.shared.summary
++            AccessibilityNotification.Announcement(String(localized: "Learned \(learned.samples) letters")).post()
++        }
++    }
++
++    func writingAidsDidChange() {
++        if !WritingAids.spellCheck { setSpellIssues([]) }
++        if !WritingAids.anyOn || !WritingAids.live {
++            aidTimer?.cancel()
++            aidWaiting = [:]
++        }
++    }
++}
+diff --git a/OwlLuna/Canvas/PageStackViews.swift b/OwlLuna/Canvas/PageStackViews.swift
+index cad343d..e9157ea 100644
+--- a/OwlLuna/Canvas/PageStackViews.swift
++++ b/OwlLuna/Canvas/PageStackViews.swift
+@@ -1071,6 +1071,7 @@ final class PageSlotView: UIView {
+     var card: BoardCardView?
+     weak var canvas: PageCanvasView?
+     var findView: FindHighlightView?
++    var spellView: SpellMarkView?
+     private(set) var itemViews: [UUID: PageItemView] = [:]
+ 
+     /// Pictures, stickers, text and links sit above the paper and below the canvas, back to front. Study tape sits
+diff --git a/OwlLuna/Canvas/WritingAids.swift b/OwlLuna/Canvas/WritingAids.swift
+new file mode 100644
+index 0000000..3dd9b67
+--- /dev/null
++++ b/OwlLuna/Canvas/WritingAids.swift
+@@ -0,0 +1,420 @@
++import UIKit
++import PencilKit
++import Vision
++
++/// Writing Aids: spell checking handwriting, tidying it (baseline, size, slant, spacing) and swapping messy letters for
++/// the writer's own most typical ones. Each aid has its own switch and all are off until turned on. Everything here is
++/// geometry and reading; the page stack decides when to run it and puts the result down as one undo step.
++enum WritingAids {
++    enum Key {
++        static let spellCheck = "writingAids.spellCheck"
++        static let tidy = "writingAids.tidy"
++        static let bestLetters = "writingAids.bestLetters"
++        static let live = "writingAids.live"
++    }
++
++    static var spellCheck: Bool { UserDefaults.standard.bool(forKey: Key.spellCheck) }
++    static var tidy: Bool { UserDefaults.standard.bool(forKey: Key.tidy) }
++    static var bestLetters: Bool { UserDefaults.standard.bool(forKey: Key.bestLetters) }
++    /// Run on their own a moment after the pen rests, rather than only from Fix This Page.
++    static var live: Bool { UserDefaults.standard.object(forKey: Key.live) as? Bool ?? true }
++    static var anyOn: Bool { spellCheck || tidy || bestLetters }
++
++    /// How long the pen rests before the aids look at what was just written.
++    static let pause: TimeInterval = 1.2
++    /// How much of the way towards tidy each change goes, so the writing still looks like the writer's.
++    static let strength: CGFloat = 0.7
++    /// Letters whose ink hangs under the line, so they don't set where the line is.
++    private static let descenders: Set<Character> = ["g", "j", "p", "q", "y", ",", ";"]
++
++    // MARK: Grouping
++
++    /// Strokes that touch one another across: one letter, or letters joined up.
++    struct Cluster {
++        var members: [Int]
++        var bounds: CGRect
++    }
++
++    struct Word {
++        var clusters: [Cluster]
++        var bounds: CGRect { clusters.reduce(CGRect.null) { $0.union($1.bounds) } }
++        var members: [Int] { clusters.flatMap(\.members) }
++        /// The usual height of its letters.
++        var unit: CGFloat { WritingAids.median(clusters.map(\.bounds.height)) }
++    }
++
++    struct Line {
++        var words: [Word]
++    }
++
++    /// Puts strokes, given by their bounds, into lines, then letters, then words. Indices are into `boxes`.
++    /// Strokes far taller than the writing around them (drawings, arrows, brackets) are left out.
++    static func group(_ boxes: [CGRect]) -> [Line] {
++        let usable = boxes.indices.filter { !boxes[$0].isNull && !boxes[$0].isInfinite && boxes[$0].height > 0.5 }
++        guard !usable.isEmpty else { return [] }
++        let typical = median(usable.map { boxes[$0].height })
++        let kept = usable.filter { boxes[$0].height <= max(typical * 3.5, 12) }
++
++        // Lines: tall strokes first, so a dot or an accent joins the letters under it rather than starting a line.
++        var bands: [(members: [Int], top: CGFloat, bottom: CGFloat)] = []
++        for index in kept.sorted(by: { boxes[$0].height > boxes[$1].height }) {
++            let box = boxes[index]
++            var best: (band: Int, score: CGFloat)?
++            for (b, band) in bands.enumerated() {
++                let height = band.bottom - band.top
++                let overlap = min(box.maxY, band.bottom) - max(box.minY, band.top)
++                var score = overlap / max(min(box.height, height), 0.5)
++                // A small mark just above or below the line's letters still belongs to it.
++                if score < 0.4, box.height < height * 0.4, box.midY > band.top - height * 0.6, box.midY < band.bottom + height * 0.3 {
++                    score = 0.4
++                }
++                if score >= 0.4, score > (best?.score ?? 0) { best = (b, score) }
++            }
++            if let best {
++                bands[best.band].members.append(index)
++                if box.height >= typical * 0.4 {
++                    bands[best.band].top = min(bands[best.band].top, box.minY)
++                    bands[best.band].bottom = max(bands[best.band].bottom, box.maxY)
++                }
++            } else {
++                bands.append(([index], box.minY, box.maxY))
++            }
++        }
++
++        var lines: [Line] = []
++        for band in bands.sorted(by: { $0.top < $1.top }) {
++            // Letters: strokes that overlap across.
++            var clusters: [Cluster] = []
++            for index in band.members.sorted(by: { boxes[$0].minX < boxes[$1].minX }) {
++                let box = boxes[index]
++                if var last = clusters.last {
++                    let overlap = min(last.bounds.maxX, box.maxX) - max(last.bounds.minX, box.minX)
++                    if overlap > 0.15 * max(min(last.bounds.width, box.width), 1) || box.maxX <= last.bounds.maxX {
++                        last.members.append(index)
++                        last.bounds = last.bounds.union(box)
++                        clusters[clusters.count - 1] = last
++                        continue
++                    }
++                }
++                clusters.append(Cluster(members: [index], bounds: box))
++            }
++            guard !clusters.isEmpty else { continue }
++            // A dot standing a little beside its stem goes with the nearest letter.
++            let height = median(clusters.map(\.bounds.height))
++            var merged: [Cluster] = []
++            for cluster in clusters {
++                if cluster.bounds.height < height * 0.3, cluster.bounds.width < height * 0.4, var last = merged.last,
++                   cluster.bounds.minX - last.bounds.maxX < height * 0.25, cluster.bounds.maxY < last.bounds.midY {
++                    last.members += cluster.members
++                    last.bounds = last.bounds.union(cluster.bounds)
++                    merged[merged.count - 1] = last
++                } else {
++                    merged.append(cluster)
++                }
++            }
++            clusters = merged
++
++            // Words: gaps much wider than the gaps between letters.
++            let gaps = zip(clusters, clusters.dropFirst()).map { max($1.bounds.minX - $0.bounds.maxX, 0) }
++            let split = max(height * 0.45, median(gaps) * 1.8)
++            var words: [Word] = [Word(clusters: [clusters[0]])]
++            for (gap, cluster) in zip(gaps, clusters.dropFirst()) {
++                if gap > split { words.append(Word(clusters: [cluster])) } else { words[words.count - 1].clusters.append(cluster) }
++            }
++            lines.append(Line(words: words))
++        }
++        return lines
++    }
++
++    // MARK: Reading
++
++    /// Reads each drawing as a word, with autocorrect off, so a misspelling is read as it was written. Each result is
++    /// the recogniser's few best guesses, best first; empty when nothing was read.
++    static func read(_ drawings: [PKDrawing]) async -> [[String]] {
++        await withCheckedContinuation { continuation in
++            DispatchQueue.global(qos: .userInitiated).async {
++                continuation.resume(returning: drawings.map(readNow))
++            }
++        }
++    }
++
++    private static func readNow(_ drawing: PKDrawing) -> [String] {
++        guard let image = InkText.image(of: drawing), let cgImage = image.cgImage else { return [] }
++        let request = VNRecognizeTextRequest()
++        request.recognitionLevel = .accurate
++        request.usesLanguageCorrection = false
++        request.recognitionLanguages = ["en-US", "es-ES"]
++        do { try VNImageRequestHandler(cgImage: cgImage).perform([request]) } catch { return [] }
++        let found = (request.results ?? []).sorted { $0.boundingBox.minX < $1.boundingBox.minX }
++        if found.count == 1 { return found[0].topCandidates(3).map(\.string) }
++        let joined = found.compactMap { $0.topCandidates(1).first?.string }.joined()
++        return joined.isEmpty ? [] : [joined]
++    }
++
++    // MARK: Spelling
++
++    /// The word without punctuation at its ends.
++    static func core(_ text: String) -> String {
++        text.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.symbols).union(.whitespacesAndNewlines))
++    }
++
++    private static func isCheckable(_ word: String) -> Bool {
++        word.count >= 3
++            && word.allSatisfy { $0.isLetter || $0 == "'" || $0 == "-" || $0 == "’" }
++            && word != word.uppercased()
++    }
++
++    @MainActor private static var languages: [String] {
++        let available = UITextChecker.availableLanguages
++        return ["en", "es"].compactMap { prefix in
++            available.first { $0 == "\(prefix)_US" || $0 == "\(prefix)_ES" } ?? available.first { $0.hasPrefix(prefix) }
++        }
++    }
++
++    /// Nil when the word is spelled right in English or Spanish, or can't be judged. Otherwise the word as read and
++    /// up to four suggestions. Any of the reader's guesses being a real word counts as right, so a hard-to-read word
++    /// isn't marked wrong.
++    @MainActor static func misspelling(_ guesses: [String]) -> (word: String, suggestions: [String])? {
++        let words = guesses.map(core).filter { !$0.isEmpty }
++        guard let read = words.first, isCheckable(read) else { return nil }
++        let languages = languages
++        guard !languages.isEmpty else { return nil }
++        let checker = UITextChecker()
++        for word in words where isCheckable(word) {
++            let range = NSRange(location: 0, length: (word as NSString).length)
++            for language in languages {
++                let wrong = checker.rangeOfMisspelledWord(in: word, range: range, startingAt: 0, wrap: false, language: language)
++                if wrong.location == NSNotFound { return nil }
++            }
++        }
++        let range = NSRange(location: 0, length: (read as NSString).length)
++        let lists = languages.map { checker.guesses(forWordRange: range, in: read, language: $0) ?? [] }
++        var suggestions: [String] = []
++        for rank in 0..<4 {
++            for list in lists where rank < list.count && !suggestions.contains(list[rank]) { suggestions.append(list[rank]) }
++        }
++        suggestions = Array(suggestions.prefix(4))
++        return suggestions.isEmpty ? nil : (read, suggestions)
++    }
++
++    // MARK: Tidying
++
++    /// Ruled paper's lines, in page points.
++    struct Rules {
++        var first: CGFloat
++        var gap: CGFloat
++
++        func nearest(to y: CGFloat) -> CGFloat { first + ((y - first) / gap).rounded() * gap }
++    }
++
++    static func rules(for page: NotebookPage) -> Rules? {
++        guard let template = page.template, [.narrowRuled, .wideRuled, .cornell].contains(template), page.size.width > 0 else { return nil }
++        let unit = page.size.width / 800
++        return Rules(first: 120 * unit, gap: template.lineGap * unit)
++    }
++
++    /// Where the word sits: the bottom of its letters that don't hang below the line.
++    static func baseline(of word: Word, text: [Character]?) -> CGFloat {
++        var bottoms: [CGFloat] = []
++        if let text, text.count == word.clusters.count {
++            for (cluster, character) in zip(word.clusters, text) where (character.isLetter || character.isNumber) && !descenders.contains(character) {
++                bottoms.append(cluster.bounds.maxY)
++            }
++        }
++        if bottoms.isEmpty { bottoms = word.clusters.map(\.bounds.maxY) }
++        return median(bottoms)
++    }
++
++    /// How far the writing leans, in radians, rightwards positive: from its long, nearly upright strokes.
++    static func slant(of strokes: [PKStroke]) -> CGFloat? {
++        var sum: CGFloat = 0, weight: CGFloat = 0
++        for stroke in strokes {
++            let points = stroke.path.interpolatedPoints(by: .distance(2)).map { $0.location.applying(stroke.transform) }
++            guard points.count >= 4 else { continue }
++            let n = CGFloat(points.count)
++            let mx = points.reduce(0) { $0 + $1.x } / n, my = points.reduce(0) { $0 + $1.y } / n
++            var sxx: CGFloat = 0, syy: CGFloat = 0, sxy: CGFloat = 0
++            for p in points {
++                sxx += (p.x - mx) * (p.x - mx)
++                syy += (p.y - my) * (p.y - my)
++                sxy += (p.x - mx) * (p.y - my)
++            }
++            sxx /= n; syy /= n; sxy /= n
++            let half = (sxx + syy) / 2, root = sqrt(((sxx - syy) / 2) * ((sxx - syy) / 2) + sxy * sxy)
++            let major = half + root, minor = max(half - root, 0.01)
++            guard major > minor * 9 else { continue }
++            let angle = 0.5 * atan2(2 * sxy, sxx - syy)
++            var dx = cos(angle), dy = sin(angle)
++            if dy < 0 { dx = -dx; dy = -dy }
++            guard dy > 0.8 else { continue }
++            let length = sqrt(major)
++            sum += atan2(-dx, dy) * length
++            weight += length
++        }
++        return weight > 0 ? sum / weight : nil
++    }
++
++    /// For each word of the line, each letter's change: straighter, upright, evenly sized and spaced, on the rule.
++    /// Words are the line's text words, left to right; `texts` is what each was read as.
++    static func tidy(_ line: Line, strokes: [Int: PKStroke], texts: [[Character]?], rules: Rules?) -> [[CGAffineTransform]] {
++        let words = line.words
++        guard !words.isEmpty else { return [] }
++        let baselines = words.indices.map { baseline(of: words[$0], text: texts[$0]) }
++        let units = words.map(\.unit)
++        let unit = median(units)
++        var target = median(baselines)
++        if let rules, abs(target - rules.nearest(to: target)) < rules.gap * 0.45 { target = rules.nearest(to: target) }
++
++        let lineStrokes = words.flatMap(\.members).compactMap { strokes[$0] }
++        let lean = min(max(slant(of: lineStrokes) ?? 0, -0.35), 0.35) * 0.6
++        let shear = tan(lean)
++
++        let wordGaps = zip(words, words.dropFirst()).map { max($1.bounds.minX - $0.bounds.maxX, 0) }
++        let wordGap = median(wordGaps)
++
++        var result: [[CGAffineTransform]] = []
++        var lastRight: CGFloat?
++        for (w, word) in words.enumerated() {
++            let base = baselines[w], left = word.bounds.minX
++            let fit = units[w] > 0 ? min(max(unit / units[w], 0.85), 1.18) : 1
++            let scale = 1 + (fit - 1) * strength
++            let upright = CGAffineTransform(a: 1, b: 0, c: shear, d: 1, tx: -shear * base, ty: 0)
++            let sized = CGAffineTransform(translationX: -left, y: -base).concatenating(CGAffineTransform(scaleX: scale, y: scale))
++                .concatenating(CGAffineTransform(translationX: left, y: base))
++            let shape = upright.concatenating(sized)
++            // A word far off the line (a superscript, a label) is left where it is.
++            let rise = abs(target - base) < unit * 0.8 ? target - base : 0
++
++            let shaped = word.clusters.map { $0.bounds.applying(shape) }
++            let gaps = zip(shaped, shaped.dropFirst()).map { $1.minX - $0.maxX }
++            let letterGap = median(gaps.map { max($0, 0) })
++            var lefts: [CGFloat] = [shaped[0].minX]
++            for (i, gap) in gaps.enumerated() {
++                let even = gap < 0 ? gap : gap + (letterGap - gap) * strength * 0.8
++                lefts.append(lefts[i] + shaped[i].width + even)
++            }
++            var shift = left - shaped[0].minX
++            if let lastRight, w > 0 {
++                let gap = word.bounds.minX - words[w - 1].bounds.maxX
++                let even = gap + (wordGap - gap) * strength * 0.8
++                shift = lastRight + max(even, unit * 0.3) - shaped[0].minX
++            }
++            var moves: [CGAffineTransform] = []
++            for (i, box) in shaped.enumerated() {
++                moves.append(shape.concatenating(CGAffineTransform(translationX: lefts[i] - box.minX + shift, y: rise)))
++            }
++            result.append(moves)
++            let lastBox = shaped[shaped.count - 1]
++            lastRight = lefts[lefts.count - 1] + lastBox.width + shift
++        }
++        return result
++    }
++
++    // MARK: Rebuilding a word
++
++    enum Piece {
++        case kept(Int)
++        case letter(Character)
++    }
++
++    /// How to turn what was read into the right spelling with the fewest letters changed: the letters to keep, by
++    /// their index in `read`, and the ones to bring in, in order.
++    static func pieces(from read: [Character], to wanted: [Character]) -> [Piece] {
++        let n = read.count, m = wanted.count
++        var cost = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
++        for i in 0...n { cost[i][0] = i }
++        for j in 0...m { cost[0][j] = j }
++        if n > 0, m > 0 {
++            for i in 1...n {
++                for j in 1...m {
++                    let same = read[i - 1] == wanted[j - 1]
++                    cost[i][j] = min(cost[i - 1][j] + 1, cost[i][j - 1] + 1, cost[i - 1][j - 1] + (same ? 0 : 1))
++                }
++            }
++        }
++        var pieces: [Piece] = []
++        var i = n, j = m
++        while i > 0 || j > 0 {
++            if i > 0, j > 0, read[i - 1] == wanted[j - 1], cost[i][j] == cost[i - 1][j - 1] {
++                pieces.append(.kept(i - 1)); i -= 1; j -= 1
++            } else if i > 0, j > 0, cost[i][j] == cost[i - 1][j - 1] + 1 {
++                pieces.append(.letter(wanted[j - 1])); i -= 1; j -= 1
++            } else if j > 0, cost[i][j] == cost[i][j - 1] + 1 {
++                pieces.append(.letter(wanted[j - 1])); j -= 1
++            } else {
++                i -= 1
++            }
++        }
++        return pieces.reversed()
++    }
++
++    // MARK: Helpers
++
++    static func median(_ values: [CGFloat]) -> CGFloat {
++        guard !values.isEmpty else { return 0 }
++        let sorted = values.sorted()
++        let mid = sorted.count / 2
++        return sorted.count % 2 == 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
++    }
++
++    /// A copy of the stroke with a new creation date, so it is told apart from the stroke it came from.
++    static func fresh(_ stroke: PKStroke, ink: PKInk? = nil, transform: CGAffineTransform, date: Date) -> PKStroke {
++        let path = PKStrokePath(controlPoints: Array(stroke.path), creationDate: date)
++        return PKStroke(ink: ink ?? stroke.ink, path: path, transform: transform, mask: stroke.mask)
++    }
++}
++
++/// A handwritten word the spell check thinks is wrong, and what it suggests.
++struct SpellIssue: Identifiable, Equatable {
++    let id = UUID()
++    let pageID: UUID
++    /// Its strokes, by their creation dates.
++    var stamps: Set<Date>
++    /// Where it is on its page.
++    var rect: CGRect
++    /// Everything read, punctuation too.
++    let read: String
++    /// The word without its punctuation.
++    let word: String
++    let suggestions: [String]
++}
++
++/// Red squiggles under the handwritten words the spell check marked. Touches pass through.
++final class SpellMarkView: UIView {
++    private let marks = CAShapeLayer()
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        backgroundColor = .clear
++        isUserInteractionEnabled = false
++        isAccessibilityElement = false
++        marks.fillColor = UIColor.clear.cgColor
++        marks.strokeColor = UIColor.systemRed.cgColor
++        marks.lineCap = .round
++        marks.lineJoin = .round
++        layer.addSublayer(marks)
++    }
++
++    required init?(coder: NSCoder) { fatalError() }
++
++    func show(_ rects: [CGRect], scale: CGFloat) {
++        let path = CGMutablePath()
++        for rect in rects {
++            let box = rect.scaled(by: scale)
++            let y = box.maxY + 3, wave: CGFloat = 2.5, step: CGFloat = 4
++            var x = box.minX
++            path.move(to: CGPoint(x: x, y: y))
++            var up = true
++            while x < box.maxX {
++                x = min(x + step, box.maxX)
++                path.addLine(to: CGPoint(x: x, y: up ? y - wave : y))
++                up.toggle()
++            }
++        }
++        CATransaction.withoutActions {
++            marks.frame = bounds
++            marks.lineWidth = 1.6
++            marks.path = path
++        }
++    }
++}
+diff --git a/OwlLuna/Editor/EditorSession.swift b/OwlLuna/Editor/EditorSession.swift
+index 0c8f5c9..96275c1 100644
+--- a/OwlLuna/Editor/EditorSession.swift
++++ b/OwlLuna/Editor/EditorSession.swift
+@@ -60,6 +60,24 @@ protocol EditorCanvasControlling: AnyObject {
+     func highlightSelectedText(_ color: HighlightColor)
+     /// Where the pages are now, for a tab to come back to. Nil until they are on screen.
+     func place() -> EditorPlace?
++    /// Writing Aids: puts the right spelling in place of a marked word.
++    func fixSpelling(_ issue: SpellIssue, with word: String)
++    /// Takes a word's mark away; learning it adds it to the spelling dictionary.
++    func dismissSpelling(_ issue: SpellIssue, learning: Bool)
++    /// Spell checks, tidies and swaps letters on a whole page now.
++    func runWritingAids(onPage index: Int)
++    /// Learns the writer's letters from every page of the notebook, changing nothing.
++    func learnHandwriting()
++    /// A Writing Aids switch changed.
++    func writingAidsDidChange()
++}
++
++extension EditorCanvasControlling {
++    func fixSpelling(_ issue: SpellIssue, with word: String) {}
++    func dismissSpelling(_ issue: SpellIssue, learning: Bool) {}
++    func runWritingAids(onPage index: Int) {}
++    func learnHandwriting() {}
++    func writingAidsDidChange() {}
+ }
+ 
+ struct ItemSelection: Equatable {
+@@ -669,6 +687,12 @@ final class EditorSession {
+ 
+     /// On a folded iPhone Duo the tools stand in the vertical bar, so the foot of the editor stays clear for the pages.
+     var toolsInRail = false
++    /// The tool tray is docked at the foot, where the pages leave room under them for it. Along the top or a side it floats.
++    var trayAtFoot = true
++    /// Handwritten words the spell check marked, newest last.
++    var spellIssues: [SpellIssue] = []
++    /// The Writing Aids are going over a page or the notebook from the menu.
++    var writingAidsWorking = false
+ 
+     /// The tool tray is at the foot of the editor while the page can be written on and nothing is being typed.
+     var showsToolTray: Bool {
+diff --git a/OwlLuna/Editor/EditorView.swift b/OwlLuna/Editor/EditorView.swift
+index 296ef1e..3fc92c7 100644
+--- a/OwlLuna/Editor/EditorView.swift
++++ b/OwlLuna/Editor/EditorView.swift
+@@ -171,6 +171,14 @@ fileprivate struct EditorContent: View {
+     @State private var tagging: TagTarget?
+     @AppStorage(SettingsKey.whiteboardTipSeen) private var boardTipSeen = false
+     @AppStorage(SettingsKey.leftHanded) private var leftHanded = false
++    @AppStorage(TrayDock.storageKey) private var trayDockRaw = TrayDock.bottom.rawValue
++    @AppStorage(WritingAids.Key.spellCheck) private var aidSpell = false
++    @AppStorage(WritingAids.Key.tidy) private var aidTidy = false
++    @AppStorage(WritingAids.Key.bestLetters) private var aidBest = false
++    @AppStorage(WritingAids.Key.live) private var aidLive = true
++    @State private var trayCarry: TrayCarry?
++    @State private var trayRoom: CGSize = .zero
++    @Environment(\.layoutDirection) private var layoutDirection
+     @State private var highlightColor = HighlightColor.last
+     @State private var findText = ""
+     @FocusState private var findFocused: Bool
+@@ -272,6 +280,13 @@ fileprivate struct EditorContent: View {
+             session.toolsInRail = railed
+             session.canvas?.toolTrayDidChange()
+         }
++        .onChange(of: trayDockRaw, initial: true) {
++            // Only a tray at the foot takes room from under the pages.
++            let atFoot = trayDock == .bottom
++            guard session.trayAtFoot != atFoot else { return }
++            session.trayAtFoot = atFoot
++            session.canvas?.toolTrayDidChange()
++        }
+         .onReceive(NotificationCenter.default.publisher(for: .owlLunaPencilSeen)) { _ in session.pencilSeen() }
+         .statusBarHidden(session.mode != .writing)
+         .persistentSystemOverlays(session.mode == .writing ? .automatic : .hidden)
+@@ -355,6 +370,7 @@ fileprivate struct EditorContent: View {
+                     VStack(spacing: 0) {
+                         if inStrip, session.mode == .writing { AnyView(runningHead) }
+                         returnBar
++                        AnyView(spellBar)
+                         if session.mode == .writing, session.openBoard != nil, !boardTipSeen { boardTip }
+                     }
+                 }
+@@ -372,11 +388,16 @@ fileprivate struct EditorContent: View {
+                         .transition(.move(edge: .bottom).combined(with: .opacity))
+                 } else if session.showsToolTray, !isCovered, !inStrip {
+                     // The tray keeps its place when a keyboard comes up; it is put away while a text box is typed in.
+-                    ToolTray(session: session, room: paneWidth, use: use)
+-                        .padding(.bottom, ToolTray.gap + session.zoomPanelLift)
+-                        .frame(maxHeight: .infinity, alignment: .bottom)
+-                        .ignoresSafeArea(.keyboard, edges: .bottom)
+-                        .transition(.move(edge: .bottom).combined(with: .opacity))
++                    // Docked anywhere but the foot, it stands in its own overlay below.
++                    if trayDock == .bottom {
++                        ToolTray(session: session, room: paneWidth, use: use, dock: .bottom, onGrip: moveTray)
++                            .offset(trayCarry?.offset ?? .zero)
++                            .scaleEffect(trayCarry == nil ? 1 : 1.03)
++                            .padding(.bottom, ToolTray.gap + session.zoomPanelLift)
++                            .frame(maxHeight: .infinity, alignment: .bottom)
++                            .ignoresSafeArea(.keyboard, edges: .bottom)
++                            .transition(.move(edge: .bottom).combined(with: .opacity))
++                    }
+                 } else if session.isEditingText, session.mode == .writing || session.mode == .focus, !isCovered, let box = session.selectedItem?.text {
+                     TypeStrip(session: session, box: box, room: paneWidth)
+                         .transition(.move(edge: .bottom).combined(with: .opacity))
+@@ -388,10 +409,75 @@ fileprivate struct EditorContent: View {
+                 }
+             }
+             .overlay { AnyView(InkCard(session: session)) }
++            .overlay { AnyView(dockedTray) }
+             .animation(Motion.adaptive(Motion.standard, reduceMotion: reduceMotion), value: session.showsToolTray)
+             .animation(Motion.adaptive(Motion.standard, reduceMotion: reduceMotion), value: session.isEditingText)
+             .onChange(of: session.showsToolTray) { session.canvas?.toolTrayDidChange() }
+             .onChange(of: session.mode) { session.dish = nil }
++            .onGeometryChange(for: CGSize.self) { $0.size } action: { trayRoom = $0 }
++            .coordinateSpace(.named(TrayDock.space))
++    }
++
++    // MARK: Moving the tool tray
++
++    private var trayDock: TrayDock { TrayDock(rawValue: trayDockRaw) ?? .bottom }
++
++    /// The tray along the top or down a side, and, while it is carried, the edge it would snap to.
++    @ViewBuilder
++    private var dockedTray: some View {
++        ZStack {
++            if let carry = trayCarry {
++                trayDropHint(TrayDock.nearest(to: carry.now, in: trayRoom, rightToLeft: layoutDirection == .rightToLeft))
++            }
++            if session.showsToolTray, !isCovered, !inStrip, trayDock != .bottom {
++                let dock = trayDock
++                GeometryReader { box in
++                    ToolTray(session: session, room: dock.isSide ? box.size.height : paneWidth, use: use, dock: dock, onGrip: moveTray)
++                        .offset(trayCarry?.offset ?? .zero)
++                        .scaleEffect(trayCarry == nil ? 1 : 1.03)
++                        .padding(dock.isSide ? Edge.Set.horizontal : Edge.Set.top, Space.x2)
++                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: dock.alignment)
++                }
++                .environment(\.panelsOpenBeside, dock.isSide)
++                .ignoresSafeArea(.keyboard)
++                .transition(.opacity)
++            }
++        }
++    }
++
++    /// A dashed outline along the edge the carried tray would snap to.
++    private func trayDropHint(_ dock: TrayDock) -> some View {
++        RoundedRectangle.bar
++            .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
++            .foregroundStyle(Color.secondary)
++            .frame(width: dock.isSide ? ToolTray.height : nil, height: dock.isSide ? nil : ToolTray.height)
++            .padding(Space.x2)
++            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: dock.alignment)
++            .allowsHitTesting(false)
++            .transition(.opacity)
++    }
++
++    private func moveTray(_ grip: TrayGrip) {
++        let motion = Motion.adaptive(Motion.standard, reduceMotion: reduceMotion)
++        switch grip {
++        case .lifted:
++            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
++        case .moved(let point):
++            if trayCarry == nil {
++                trayCarry = TrayCarry(start: point, now: point)
++            } else {
++                trayCarry?.now = point
++            }
++        case .dropped(let point):
++            let dock = TrayDock.nearest(to: point, in: trayRoom, rightToLeft: layoutDirection == .rightToLeft)
++            withAnimation(motion) {
++                trayCarry = nil
++                trayDockRaw = dock.rawValue
++            }
++            UISelectionFeedbackGenerator().selectionChanged()
++        case .cancelled:
++            withAnimation(motion) { trayCarry = nil }
++        }
+     }
+ 
+     /// A shortcut in the tool tray: the same things the Add and More menus do.
+@@ -1304,6 +1390,88 @@ fileprivate struct EditorContent: View {
+         .accessibilityIdentifier("editor.text.bar")
+     }
+ 
++    // MARK: Writing Aids
++
++    /// Each aid on its own switch, so one that works badly can be turned off without the others.
++    @ViewBuilder
++    private var writingAidRows: some View {
++        aidSwitch("Spell Check", $aidSpell)
++        aidSwitch("Tidy Handwriting", $aidTidy)
++        aidSwitch("Use My Best Letters", $aidBest)
++        MenuBreak()
++        aidSwitch("Fix As I Write", $aidLive)
++        Button { session.canvas?.runWritingAids(onPage: session.currentPage) } label: {
++            Label("Fix This Page", systemImage: "wand.and.sparkles")
++        }
++        .disabled(!(aidSpell || aidTidy || aidBest) || session.writingAidsWorking)
++        MenuBreak()
++        Button { session.canvas?.learnHandwriting() } label: {
++            Label("Learn My Letters From This Notebook", systemImage: "character.book.closed")
++        }
++        .disabled(session.writingAidsWorking)
++        Button(role: .destructive) { LetterBank.shared.forgetAll() } label: {
++            Label("Forget My Letters (\(LetterBank.shared.summary.samples) learned)", systemImage: "trash")
++        }
++    }
++
++    private func aidSwitch(_ title: LocalizedStringKey, _ value: Binding<Bool>) -> some View {
++        Button {
++            value.wrappedValue.toggle()
++            session.canvas?.writingAidsDidChange()
++        } label: {
++            Label(title, systemImage: value.wrappedValue ? "checkmark.circle.fill" : "circle")
++        }
++        .accessibilityValue(value.wrappedValue ? Text("On") : Text("Off"))
++    }
++
++    /// The newest word the spell check marked, with what it might be. A tap on a suggestion rewrites the word.
++    @ViewBuilder
++    private var spellBar: some View {
++        if session.mode == .writing, session.writingAidsWorking {
++            HStack(spacing: Space.x2) {
++                ProgressView()
++                Text("Going over your writing…").font(.subheadline)
++            }
++            .padding(.horizontal, Space.x2)
++            .floatingBar(leading: Space.x1, trailing: Space.x1)
++            .padding(.top, Space.x2)
++        } else if session.mode == .writing, let issue = session.spellIssues.last {
++            HStack(spacing: 0) {
++                Text(issue.word)
++                    .strikethrough(true, color: .red)
++                    .foregroundStyle(Color.red)
++                    .lineLimit(1)
++                    .padding(.horizontal, Space.x2)
++                barRule
++                ForEach(issue.suggestions, id: \.self) { word in
++                    Button { session.canvas?.fixSpelling(issue, with: word) } label: {
++                        Text(word).lineLimit(1).padding(.horizontal, Space.x1)
++                    }
++                }
++                barRule
++                Button { session.canvas?.dismissSpelling(issue, learning: true) } label: {
++                    Label("Add to Dictionary", systemImage: "text.book.closed")
++                }
++                Button { session.canvas?.dismissSpelling(issue, learning: false) } label: {
++                    Label("Ignore", systemImage: "xmark")
++                }
++                if session.spellIssues.count > 1 {
++                    Text("\(session.spellIssues.count)")
++                        .font(.caption.weight(.bold))
++                        .monospacedDigit()
++                        .padding(.horizontal, Space.x2)
++                        .accessibilityLabel(Text("\(session.spellIssues.count) words marked"))
++                }
++            }
++            .labelStyle(.iconOnly)
++            .floatingBar(leading: Space.x1, trailing: Space.x1)
++            .padding(.top, Space.x2)
++            .transition(.move(edge: .top).combined(with: .opacity))
++            .accessibilityElement(children: .contain)
++            .accessibilityLabel(Text("Spelling: \(issue.word)"))
++        }
++    }
++
+     /// After a link was followed: the way back to the page it was on, or to the notebook it was in.
+     @ViewBuilder
+     private var returnBar: some View {
+@@ -1546,6 +1714,8 @@ fileprivate struct EditorContent: View {
+                 } label: { Label("Whiteboard", systemImage: "scribble.variable") }
+             }
+             selectRows
++            OwlLunaMenu { writingAidRows } label: { Label("Writing Aids", systemImage: "wand.and.sparkles") }
++                .disabled(document.isReadOnly)
+             OwlLunaMenu { studyRows } label: { Label("Study", systemImage: "graduationcap") }
+             presentRows
+             if DrawingInput.hasPencil {
+diff --git a/OwlLuna/Editor/ToolTray.swift b/OwlLuna/Editor/ToolTray.swift
+index 8c0d6c1..63191e8 100644
+--- a/OwlLuna/Editor/ToolTray.swift
++++ b/OwlLuna/Editor/ToolTray.swift
+@@ -13,7 +13,13 @@ struct ToolTray: View {
+     /// Along the band across the top of an opened iPhone Duo held upright it is the same, in a row.
+     var inBand = false
+     let use: (ToolExtra) -> Void
++    /// Where the editor's tray stands. Down a side it is a column with all its tools.
++    var dock = TrayDock.bottom
++    /// Set where the tray can be moved: it shows a grip that lifts the tray after a hold.
++    var onGrip: ((TrayGrip) -> Void)? = nil
+     @State private var toolbox = Toolbox.shared
++    @State private var lifted = false
++    @GestureState private var gripping = false
+     @State private var hidden: Edge.Set = []
+     @State private var editing: UUID?
+     @State private var editingEraser = false
+@@ -29,6 +35,11 @@ struct ToolTray: View {
+     private static let rule: CGFloat = 17
+     private static let margin = Space.x4
+     private static let fade: CGFloat = 20
++    /// The grip's depth along the tray.
++    static let gripDepth: CGFloat = 24
++
++    /// The pens and buttons run down, as in the iPhone Duo's rail or the tray docked at a side.
++    private var isColumn: Bool { vertical || dock.isSide }
+ 
+     /// How a tray is shared out: the width its pens get, in which they scroll if it is short, and how many shortcuts show.
+     struct Plan: Equatable {
+@@ -52,7 +63,7 @@ struct ToolTray: View {
+     }
+ 
+     var body: some View {
+-        if vertical { column } else if inBand { row } else { tray }
++        if vertical { column } else if inBand { row } else if dock.isSide { sideColumn } else { tray }
+     }
+ 
+     /// The pens scroll when the column is too short for them all.
+@@ -94,11 +105,12 @@ struct ToolTray: View {
+     private var tray: some View {
+         let pens = toolbox.shelf.usable
+         let extras = ToolExtra.allCases.filter(toolbox.extras.contains)
+-        let plan = Self.plan(pens: pens.count, extras: extras.count, room: room)
++        let plan = Self.plan(pens: pens.count, extras: extras.count, room: room - (onGrip == nil ? 0 : Self.gripDepth))
+         // Pens that all fit have no edge to fade at, whatever the scroll view last said: its word on a first
+         // layout, when the tray has no width yet, isn't always taken back.
+         let scrolls = plan.pens < CGFloat(pens.count + (toolbox.shelf.isFull ? 0 : 1)) * Self.slot - 0.5
+         HStack(spacing: 0) {
++            if onGrip != nil { grip }
+             penRow(pens)
+                 .frame(width: plan.pens, height: Self.button)
+                 .mask { edgeFade(scrolls) }
+@@ -115,15 +127,106 @@ struct ToolTray: View {
+         .accessibilityElement(children: .contain)
+         .accessibilityLabel(Text("Tools"))
+         .accessibilityIdentifier("editor.tools.tray")
+-        .overlay(alignment: .top) {
++        .overlay(alignment: dock == .top ? Alignment.bottom : Alignment.top) {
+             Group {
+                 if toolbox.shape != nil { ShapeStrip(session: session, toolbox: toolbox, button: Self.shapeButton(room: room)).transition(.opacity) }
+             }
+-            .alignmentGuide(.top) { $0[.bottom] + Space.x2 }
++            // Over the tray at the foot; under it when the tray is along the top.
++            .alignmentGuide(dock == .top ? VerticalAlignment.bottom : VerticalAlignment.top) {
++                dock == .top ? $0[.top] - Space.x2 : $0[.bottom] + Space.x2
++            }
++        }
++        .animation(Motion.adaptive(Motion.standard, reduceMotion: reduceMotion), value: toolbox.shape == nil)
++    }
++
++    /// The whole tray turned down a side of the editor: the pens, the eraser, the lasso, the shortcuts and Customise.
++    private var sideColumn: some View {
++        let pens = toolbox.shelf.usable
++        let extras = ToolExtra.allCases.filter(toolbox.extras.contains)
++        let plan = Self.plan(pens: pens.count, extras: extras.count, room: room - (onGrip == nil ? 0 : Self.gripDepth))
++        let scrolls = plan.pens < CGFloat(pens.count + (toolbox.shelf.isFull ? 0 : 1)) * Self.slot - 0.5
++        let shapesAfter = dock == .leading
++        return VStack(spacing: 0) {
++            if onGrip != nil { grip }
++            penRow(pens, axis: .vertical)
++                .frame(width: Self.button, height: plan.pens)
++                .mask { edgeFade(scrolls, axis: .vertical) }
++            sideRule
++            eraserButton
++            lassoButton
++            sideRule
++            ForEach(extras.prefix(plan.extras)) { extraButton($0) }
++            customiseButton
++        }
++        .padding(.vertical, Self.inset)
++        .frame(width: Self.height)
++        .board(in: RoundedRectangle.bar)
++        .accessibilityElement(children: .contain)
++        .accessibilityLabel(Text("Tools"))
++        .accessibilityIdentifier("editor.tools.tray")
++        .overlay(alignment: shapesAfter ? Alignment.trailing : Alignment.leading) {
++            Group {
++                if toolbox.shape != nil { ShapeStrip(session: session, toolbox: toolbox, axis: .vertical).transition(.opacity) }
++            }
++            // Beside the column, on the page's side of it.
++            .alignmentGuide(shapesAfter ? HorizontalAlignment.trailing : HorizontalAlignment.leading) {
++                shapesAfter ? $0[.leading] - Space.x2 : $0[.trailing] + Space.x2
++            }
+         }
+         .animation(Motion.adaptive(Motion.standard, reduceMotion: reduceMotion), value: toolbox.shape == nil)
+     }
+ 
++    private var sideRule: some View {
++        Rectangle().fill(Color.hairline).frame(width: 24, height: 1).padding(.vertical, Space.x2)
++    }
++
++    /// The handle the tray is moved by. A tap does nothing; it must be held before it lifts the tray.
++    private var grip: some View {
++        Image(systemName: "line.3.horizontal")
++            .font(.system(size: 14, weight: .semibold))
++            .rotationEffect(isColumn ? Angle.zero : Angle.degrees(90))
++            .foregroundStyle(Color.secondary)
++            .frame(width: isColumn ? Self.button : Self.gripDepth, height: isColumn ? Self.gripDepth : Self.button)
++            .contentShape(Rectangle())
++            .gesture(gripGesture)
++            .onChange(of: gripping) { _, held in
++                // The hold was taken away (a sheet came up, say) without a drop: the tray goes back.
++                if !held, lifted {
++                    lifted = false
++                    onGrip?(.cancelled)
++                }
++            }
++            .accessibilityElement()
++            .accessibilityLabel(Text("Move Tools"))
++            .accessibilityHint(Text("Touch and hold, then drag towards an edge of the screen"))
++            .accessibilityIdentifier("editor.tools.grip")
++    }
++
++    private var gripGesture: some Gesture {
++        LongPressGesture(minimumDuration: TrayDock.holdToLift)
++            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(TrayDock.space)))
++            .updating($gripping) { value, state, _ in
++                if case .second(true, _) = value { state = true }
++            }
++            .onChanged { value in
++                guard case .second(true, let drag) = value else { return }
++                if !lifted {
++                    lifted = true
++                    onGrip?(.lifted)
++                }
++                if let drag { onGrip?(.moved(drag.location)) }
++            }
++            .onEnded { value in
++                let wasLifted = lifted
++                lifted = false
++                if case .second(true, let drag?) = value {
++                    onGrip?(.dropped(drag.location))
++                } else if wasLifted {
++                    onGrip?(.cancelled)
++                }
++            }
++    }
++
+     /// The pens fade out at an end they run on past.
+     private func edgeFade(_ scrolls: Bool, axis: Axis = .horizontal) -> some View {
+         let across = axis == .horizontal
+@@ -153,7 +256,7 @@ struct ToolTray: View {
+                     }
+                     if !toolbox.shelf.isFull {
+                         Button(action: addPen) { Label("New Pen", systemImage: "plus") }
+-                            .buttonStyle(NewPenButtonStyle(turned: vertical))
++                            .buttonStyle(NewPenButtonStyle(turned: isColumn))
+                             .accessibilityHint(Text("Adds a pen like the one in hand, in another colour"))
+                             .accessibilityIdentifier("editor.tools.add")
+                     }
+@@ -163,7 +266,7 @@ struct ToolTray: View {
+             .scrollIndicators(.hidden)
+             .onScrollGeometryChange(for: Edge.Set.self) { geometry in
+                 // A tray with no width yet has no edges to report. The column and the band's row always have their room.
+-                guard room > 0 || inBand || vertical else { return [] }
++                guard room > 0 || inBand || isColumn else { return [] }
+                 if axis == .vertical {
+                     let y = geometry.contentOffset.y, end = geometry.contentSize.height - geometry.containerSize.height
+                     return (y > 1 ? Edge.Set.top : []).union(y < end - 1 ? .bottom : [])
+@@ -188,7 +291,7 @@ struct ToolTray: View {
+         return Button { if inHand { editing = pen.id } else { take(.pen(pen.id), named: name) } } label: {
+             ToolSwatch(preset: pen, inUse: inHand, onDark: session.inkIsLight, turned: session.paperIsNight)
+         }
+-        .buttonStyle(ToolSwatchButtonStyle(turned: vertical))
++        .buttonStyle(ToolSwatchButtonStyle(turned: isColumn))
+         .panel("Pen Options", isPresented: Binding(get: { editing == pen.id }, set: { if !$0, editing == pen.id { editing = nil } })) {
+             ScrollView { PenOptions(id: pen.id, toolbox: toolbox, onDark: session.inkIsLight, turned: session.paperIsNight) { remove(pen) } }
+                 .scrollBounceBehavior(.basedOnSize)
+@@ -200,8 +303,8 @@ struct ToolTray: View {
+         .accessibilityAddTraits(inHand ? .isSelected : [])
+         .accessibilityActions {
+             Button("Change Pen") { change(pen) }
+-            if index > 0 { Button(vertical ? "Move Up" : "Move Left") { toolbox.shelf.move(pen.id, by: -1) } }
+-            if index < count - 1 { Button(vertical ? "Move Down" : "Move Right") { toolbox.shelf.move(pen.id, by: 1) } }
++            if index > 0 { Button(isColumn ? "Move Up" : "Move Left") { toolbox.shelf.move(pen.id, by: -1) } }
++            if index < count - 1 { Button(isColumn ? "Move Down" : "Move Right") { toolbox.shelf.move(pen.id, by: 1) } }
+             if count > 1 { Button("Remove") { remove(pen) } }
+         }
+         .accessibilityShowsLargeContentViewer { Label(name, systemImage: pen.symbol) }
+diff --git a/OwlLuna/Editor/TrayDock.swift b/OwlLuna/Editor/TrayDock.swift
+new file mode 100644
+index 0000000..b38c144
+--- /dev/null
++++ b/OwlLuna/Editor/TrayDock.swift
+@@ -0,0 +1,60 @@
++import SwiftUI
++
++/// Where the tool tray stands: along the foot, along the top, or down either side of the editor.
++/// It is moved by holding its grip until it lifts, then dragging it towards an edge; it snaps to the nearest one.
++enum TrayDock: String, CaseIterable {
++    case bottom, top, leading, trailing
++
++    /// Where the choice is kept between launches.
++    static let storageKey = "toolTrayDock"
++    /// The space the tray is dragged in: the editor's page stack.
++    static let space = "toolTrayRoom"
++    /// How long the grip must be held before the tray lifts, so a tap or a brush of the hand never moves it.
++    static let holdToLift: Double = 0.35
++
++    /// Down a side, the tray is a column.
++    var isSide: Bool { self == .leading || self == .trailing }
++
++    var alignment: Alignment {
++        switch self {
++        case .bottom: .bottom
++        case .top: .top
++        case .leading: .leading
++        case .trailing: .trailing
++        }
++    }
++
++    /// The edge of a pane of `size` nearest to `point`.
++    static func nearest(to point: CGPoint, in size: CGSize, rightToLeft: Bool) -> TrayDock {
++        guard size.width > 0, size.height > 0 else { return .bottom }
++        let left: TrayDock = rightToLeft ? .trailing : .leading
++        let right: TrayDock = rightToLeft ? .leading : .trailing
++        let distances: [(TrayDock, CGFloat)] = [
++            (left, point.x),
++            (right, size.width - point.x),
++            (.top, point.y),
++            (.bottom, size.height - point.y),
++        ]
++        return distances.min { $0.1 < $1.1 }?.0 ?? .bottom
++    }
++}
++
++/// What the tray's grip reports as it is held and dragged. Points are in the `TrayDock.space` coordinate space.
++enum TrayGrip {
++    /// Held long enough: the tray is lifted.
++    case lifted
++    /// Carried to here.
++    case moved(CGPoint)
++    /// Let go here.
++    case dropped(CGPoint)
++    /// The hold ended without a drop.
++    case cancelled
++}
++
++/// The tray while it is being carried: where the finger took it up and where the finger is now.
++struct TrayCarry: Equatable {
++    var start: CGPoint
++    var now: CGPoint
++
++    var offset: CGSize { CGSize(width: now.x - start.x, height: now.y - start.y) }
++}

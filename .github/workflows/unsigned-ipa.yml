@@ -18,7 +18,7 @@ on:
         type: boolean
         default: true
       movable_toolbar:
-        description: Apply patches/movable-toolbar.patch (hold the tray's grip and drag it to any edge)
+        description: Apply patches/personal-owlluna.patch (movable toolbar + Writing Aids)
         type: boolean
         default: true
 
@@ -45,14 +45,14 @@ jobs:
         with:
           path: .owlluna-ipa
 
-      - name: Apply the movable toolbar patch
+      - name: Apply the personal OwlLuna patch
         if: ${{ github.event_name == 'push' || inputs.movable_toolbar }}
         run: |
-          git apply --check .owlluna-ipa/patches/movable-toolbar.patch || {
-            echo "::error::The movable toolbar patch doesn't fit this version of OwlLuna. Build ref 0e785a4, or untick movable_toolbar."
+          git apply --check .owlluna-ipa/patches/personal-owlluna.patch || {
+            echo "::error::The personal patch doesn't fit this version of OwlLuna. Build ref 0e785a4, or untick movable_toolbar."
             exit 1
           }
-          git apply .owlluna-ipa/patches/movable-toolbar.patch
+          git apply .owlluna-ipa/patches/personal-owlluna.patch
           rm -rf .owlluna-ipa
           git status --short
 
@@ -108,7 +108,7 @@ jobs:
           build=$(plist CFBundleVersion "$app/Info.plist")
           sha=$(git rev-parse --short HEAD)
           name="OwlLuna-$version-build-$build-$sha-unsigned"
-          if [ "${{ github.event_name == 'push' || inputs.movable_toolbar }}" = "true" ]; then name="$name-movable-toolbar"; fi
+          if [ "${{ github.event_name == 'push' || inputs.movable_toolbar }}" = "true" ]; then name="$name-personal"; fi
 
           (cd "$work" && zip -qry -X "$RUNNER_TEMP/$name.ipa" Payload)
           echo "IPA_NAME=$name" >> "$GITHUB_ENV"
