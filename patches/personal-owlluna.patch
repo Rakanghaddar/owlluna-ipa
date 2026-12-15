@@ -1,6 +1,6 @@
 diff --git a/OwlLuna/Canvas/LetterBank.swift b/OwlLuna/Canvas/LetterBank.swift
 new file mode 100644
-index 0000000..62b6034
+index 0000000..cdefb0c
 --- /dev/null
 +++ b/OwlLuna/Canvas/LetterBank.swift
 @@ -0,0 +1,180 @@
@@ -115,7 +115,7 @@ index 0000000..62b6034
 +            stroke.transform = stroke.transform.concatenating(normal)
 +            return stroke
 +        }
-+        let distance = Self.distance(Self.feature(of: placed), list[typical.index].feature)
++        let distance = CGFloat(Self.distance(Self.feature(of: placed), list[typical.index].feature))
 +        return distance > typical.mean + 1.5 * typical.spread && distance > typical.mean * 1.3
 +    }
 +
