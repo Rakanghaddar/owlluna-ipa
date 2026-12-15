@@ -14,6 +14,10 @@ on:
         description: Keep the Home Screen widgets extension (untick if FlareStore fails to install the IPA)
         type: boolean
         default: true
+      movable_toolbar:
+        description: Apply patches/movable-toolbar.patch (hold the tray's grip and drag it to any edge)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -30,6 +34,24 @@ jobs:
         with:
           repository: owaisazmal/OwlLuna
           ref: ${{ inputs.ref }}
+
+      # After the official checkout, which cleans the workspace, so this folder survives.
+      - name: Check out this repo's patches
+        if: ${{ inputs.movable_toolbar }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .owlluna-ipa
+
+      - name: Apply the movable toolbar patch
+        if: ${{ inputs.movable_toolbar }}
+        run: |
+          git apply --check .owlluna-ipa/patches/movable-toolbar.patch || {
+            echo "::error::The movable toolbar patch doesn't fit this version of OwlLuna. Build ref 0e785a4, or untick movable_toolbar."
+            exit 1
+          }
+          git apply .owlluna-ipa/patches/movable-toolbar.patch
+          rm -rf .owlluna-ipa
+          git status --short
 
       - name: Pick Xcode
         run: |
@@ -83,6 +105,7 @@ jobs:
           build=$(plist CFBundleVersion "$app/Info.plist")
           sha=$(git rev-parse --short HEAD)
           name="OwlLuna-$version-build-$build-$sha-unsigned"
+          if [ "${{ inputs.movable_toolbar }}" = "true" ]; then name="$name-movable-toolbar"; fi
 
           (cd "$work" && zip -qry -X "$RUNNER_TEMP/$name.ipa" Payload)
           echo "IPA_NAME=$name" >> "$GITHUB_ENV"

@@ -1,0 +1,419 @@
+diff --git a/OwlLuna/Canvas/PageStack.swift b/OwlLuna/Canvas/PageStack.swift
+index b0a4e1a..f3672ff 100644
+--- a/OwlLuna/Canvas/PageStack.swift
++++ b/OwlLuna/Canvas/PageStack.swift
+@@ -801,7 +801,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
+     /// What the tool tray takes of the foot of the view while it shows: itself, the gap under it and what it stands on,
+     /// the home indicator's margin or the zoom window.
+     private var toolsObscured: CGFloat {
+-        guard session.showsToolTray, !session.toolsInRail else { return 0 }
++        guard session.showsToolTray, !session.toolsInRail, session.trayAtFoot else { return 0 }
+         return ToolTray.height + ToolTray.gap + max(view.safeAreaInsets.bottom, zoomPanel.map { view.bounds.maxY - $0.frame.minY } ?? 0)
+     }
+ 
+diff --git a/OwlLuna/Editor/EditorSession.swift b/OwlLuna/Editor/EditorSession.swift
+index 0c8f5c9..d4ee4a5 100644
+--- a/OwlLuna/Editor/EditorSession.swift
++++ b/OwlLuna/Editor/EditorSession.swift
+@@ -669,6 +669,8 @@ final class EditorSession {
+ 
+     /// On a folded iPhone Duo the tools stand in the vertical bar, so the foot of the editor stays clear for the pages.
+     var toolsInRail = false
++    /// The tool tray is docked at the foot, where the pages leave room under them for it. Along the top or a side it floats.
++    var trayAtFoot = true
+ 
+     /// The tool tray is at the foot of the editor while the page can be written on and nothing is being typed.
+     var showsToolTray: Bool {
+diff --git a/OwlLuna/Editor/EditorView.swift b/OwlLuna/Editor/EditorView.swift
+index 296ef1e..804c053 100644
+--- a/OwlLuna/Editor/EditorView.swift
++++ b/OwlLuna/Editor/EditorView.swift
+@@ -171,6 +171,10 @@ fileprivate struct EditorContent: View {
+     @State private var tagging: TagTarget?
+     @AppStorage(SettingsKey.whiteboardTipSeen) private var boardTipSeen = false
+     @AppStorage(SettingsKey.leftHanded) private var leftHanded = false
++    @AppStorage(TrayDock.storageKey) private var trayDockRaw = TrayDock.bottom.rawValue
++    @State private var trayCarry: TrayCarry?
++    @State private var trayRoom: CGSize = .zero
++    @Environment(\.layoutDirection) private var layoutDirection
+     @State private var highlightColor = HighlightColor.last
+     @State private var findText = ""
+     @FocusState private var findFocused: Bool
+@@ -272,6 +276,13 @@ fileprivate struct EditorContent: View {
+             session.toolsInRail = railed
+             session.canvas?.toolTrayDidChange()
+         }
++        .onChange(of: trayDockRaw, initial: true) {
++            // Only a tray at the foot takes room from under the pages.
++            let atFoot = trayDock == .bottom
++            guard session.trayAtFoot != atFoot else { return }
++            session.trayAtFoot = atFoot
++            session.canvas?.toolTrayDidChange()
++        }
+         .onReceive(NotificationCenter.default.publisher(for: .owlLunaPencilSeen)) { _ in session.pencilSeen() }
+         .statusBarHidden(session.mode != .writing)
+         .persistentSystemOverlays(session.mode == .writing ? .automatic : .hidden)
+@@ -372,11 +383,16 @@ fileprivate struct EditorContent: View {
+                         .transition(.move(edge: .bottom).combined(with: .opacity))
+                 } else if session.showsToolTray, !isCovered, !inStrip {
+                     // The tray keeps its place when a keyboard comes up; it is put away while a text box is typed in.
+-                    ToolTray(session: session, room: paneWidth, use: use)
+-                        .padding(.bottom, ToolTray.gap + session.zoomPanelLift)
+-                        .frame(maxHeight: .infinity, alignment: .bottom)
+-                        .ignoresSafeArea(.keyboard, edges: .bottom)
+-                        .transition(.move(edge: .bottom).combined(with: .opacity))
++                    // Docked anywhere but the foot, it stands in its own overlay below.
++                    if trayDock == .bottom {
++                        ToolTray(session: session, room: paneWidth, use: use, dock: .bottom, onGrip: moveTray)
++                            .offset(trayCarry?.offset ?? .zero)
++                            .scaleEffect(trayCarry == nil ? 1 : 1.03)
++                            .padding(.bottom, ToolTray.gap + session.zoomPanelLift)
++                            .frame(maxHeight: .infinity, alignment: .bottom)
++                            .ignoresSafeArea(.keyboard, edges: .bottom)
++                            .transition(.move(edge: .bottom).combined(with: .opacity))
++                    }
+                 } else if session.isEditingText, session.mode == .writing || session.mode == .focus, !isCovered, let box = session.selectedItem?.text {
+                     TypeStrip(session: session, box: box, room: paneWidth)
+                         .transition(.move(edge: .bottom).combined(with: .opacity))
+@@ -388,10 +404,75 @@ fileprivate struct EditorContent: View {
+                 }
+             }
+             .overlay { AnyView(InkCard(session: session)) }
++            .overlay { AnyView(dockedTray) }
+             .animation(Motion.adaptive(Motion.standard, reduceMotion: reduceMotion), value: session.showsToolTray)
+             .animation(Motion.adaptive(Motion.standard, reduceMotion: reduceMotion), value: session.isEditingText)
+             .onChange(of: session.showsToolTray) { session.canvas?.toolTrayDidChange() }
+             .onChange(of: session.mode) { session.dish = nil }
++            .onGeometryChange(for: CGSize.self) { $0.size } action: { trayRoom = $0 }
++            .coordinateSpace(.named(TrayDock.space))
++    }
++
++    // MARK: Moving the tool tray
++
++    private var trayDock: TrayDock { TrayDock(rawValue: trayDockRaw) ?? .bottom }
++
++    /// The tray along the top or down a side, and, while it is carried, the edge it would snap to.
++    @ViewBuilder
++    private var dockedTray: some View {
++        ZStack {
++            if let carry = trayCarry {
++                trayDropHint(TrayDock.nearest(to: carry.now, in: trayRoom, rightToLeft: layoutDirection == .rightToLeft))
++            }
++            if session.showsToolTray, !isCovered, !inStrip, trayDock != .bottom {
++                let dock = trayDock
++                GeometryReader { box in
++                    ToolTray(session: session, room: dock.isSide ? box.size.height : paneWidth, use: use, dock: dock, onGrip: moveTray)
++                        .offset(trayCarry?.offset ?? .zero)
++                        .scaleEffect(trayCarry == nil ? 1 : 1.03)
++                        .padding(dock.isSide ? Edge.Set.horizontal : Edge.Set.top, Space.x2)
++                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: dock.alignment)
++                }
++                .environment(\.panelsOpenBeside, dock.isSide)
++                .ignoresSafeArea(.keyboard)
++                .transition(.opacity)
++            }
++        }
++    }
++
++    /// A dashed outline along the edge the carried tray would snap to.
++    private func trayDropHint(_ dock: TrayDock) -> some View {
++        RoundedRectangle.bar
++            .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
++            .foregroundStyle(Color.secondary)
++            .frame(width: dock.isSide ? ToolTray.height : nil, height: dock.isSide ? nil : ToolTray.height)
++            .padding(Space.x2)
++            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: dock.alignment)
++            .allowsHitTesting(false)
++            .transition(.opacity)
++    }
++
++    private func moveTray(_ grip: TrayGrip) {
++        let motion = Motion.adaptive(Motion.standard, reduceMotion: reduceMotion)
++        switch grip {
++        case .lifted:
++            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
++        case .moved(let point):
++            if trayCarry == nil {
++                trayCarry = TrayCarry(start: point, now: point)
++            } else {
++                trayCarry?.now = point
++            }
++        case .dropped(let point):
++            let dock = TrayDock.nearest(to: point, in: trayRoom, rightToLeft: layoutDirection == .rightToLeft)
++            withAnimation(motion) {
++                trayCarry = nil
++                trayDockRaw = dock.rawValue
++            }
++            UISelectionFeedbackGenerator().selectionChanged()
++        case .cancelled:
++            withAnimation(motion) { trayCarry = nil }
++        }
+     }
+ 
+     /// A shortcut in the tool tray: the same things the Add and More menus do.
+diff --git a/OwlLuna/Editor/ToolTray.swift b/OwlLuna/Editor/ToolTray.swift
+index 8c0d6c1..63191e8 100644
+--- a/OwlLuna/Editor/ToolTray.swift
++++ b/OwlLuna/Editor/ToolTray.swift
+@@ -13,7 +13,13 @@ struct ToolTray: View {
+     /// Along the band across the top of an opened iPhone Duo held upright it is the same, in a row.
+     var inBand = false
+     let use: (ToolExtra) -> Void
++    /// Where the editor's tray stands. Down a side it is a column with all its tools.
++    var dock = TrayDock.bottom
++    /// Set where the tray can be moved: it shows a grip that lifts the tray after a hold.
++    var onGrip: ((TrayGrip) -> Void)? = nil
+     @State private var toolbox = Toolbox.shared
++    @State private var lifted = false
++    @GestureState private var gripping = false
+     @State private var hidden: Edge.Set = []
+     @State private var editing: UUID?
+     @State private var editingEraser = false
+@@ -29,6 +35,11 @@ struct ToolTray: View {
+     private static let rule: CGFloat = 17
+     private static let margin = Space.x4
+     private static let fade: CGFloat = 20
++    /// The grip's depth along the tray.
++    static let gripDepth: CGFloat = 24
++
++    /// The pens and buttons run down, as in the iPhone Duo's rail or the tray docked at a side.
++    private var isColumn: Bool { vertical || dock.isSide }
+ 
+     /// How a tray is shared out: the width its pens get, in which they scroll if it is short, and how many shortcuts show.
+     struct Plan: Equatable {
+@@ -52,7 +63,7 @@ struct ToolTray: View {
+     }
+ 
+     var body: some View {
+-        if vertical { column } else if inBand { row } else { tray }
++        if vertical { column } else if inBand { row } else if dock.isSide { sideColumn } else { tray }
+     }
+ 
+     /// The pens scroll when the column is too short for them all.
+@@ -94,11 +105,12 @@ struct ToolTray: View {
+     private var tray: some View {
+         let pens = toolbox.shelf.usable
+         let extras = ToolExtra.allCases.filter(toolbox.extras.contains)
+-        let plan = Self.plan(pens: pens.count, extras: extras.count, room: room)
++        let plan = Self.plan(pens: pens.count, extras: extras.count, room: room - (onGrip == nil ? 0 : Self.gripDepth))
+         // Pens that all fit have no edge to fade at, whatever the scroll view last said: its word on a first
+         // layout, when the tray has no width yet, isn't always taken back.
+         let scrolls = plan.pens < CGFloat(pens.count + (toolbox.shelf.isFull ? 0 : 1)) * Self.slot - 0.5
+         HStack(spacing: 0) {
++            if onGrip != nil { grip }
+             penRow(pens)
+                 .frame(width: plan.pens, height: Self.button)
+                 .mask { edgeFade(scrolls) }
+@@ -115,15 +127,106 @@ struct ToolTray: View {
+         .accessibilityElement(children: .contain)
+         .accessibilityLabel(Text("Tools"))
+         .accessibilityIdentifier("editor.tools.tray")
+-        .overlay(alignment: .top) {
++        .overlay(alignment: dock == .top ? Alignment.bottom : Alignment.top) {
+             Group {
+                 if toolbox.shape != nil { ShapeStrip(session: session, toolbox: toolbox, button: Self.shapeButton(room: room)).transition(.opacity) }
+             }
+-            .alignmentGuide(.top) { $0[.bottom] + Space.x2 }
++            // Over the tray at the foot; under it when the tray is along the top.
++            .alignmentGuide(dock == .top ? VerticalAlignment.bottom : VerticalAlignment.top) {
++                dock == .top ? $0[.top] - Space.x2 : $0[.bottom] + Space.x2
++            }
++        }
++        .animation(Motion.adaptive(Motion.standard, reduceMotion: reduceMotion), value: toolbox.shape == nil)
++    }
++
++    /// The whole tray turned down a side of the editor: the pens, the eraser, the lasso, the shortcuts and Customise.
++    private var sideColumn: some View {
++        let pens = toolbox.shelf.usable
++        let extras = ToolExtra.allCases.filter(toolbox.extras.contains)
++        let plan = Self.plan(pens: pens.count, extras: extras.count, room: room - (onGrip == nil ? 0 : Self.gripDepth))
++        let scrolls = plan.pens < CGFloat(pens.count + (toolbox.shelf.isFull ? 0 : 1)) * Self.slot - 0.5
++        let shapesAfter = dock == .leading
++        return VStack(spacing: 0) {
++            if onGrip != nil { grip }
++            penRow(pens, axis: .vertical)
++                .frame(width: Self.button, height: plan.pens)
++                .mask { edgeFade(scrolls, axis: .vertical) }
++            sideRule
++            eraserButton
++            lassoButton
++            sideRule
++            ForEach(extras.prefix(plan.extras)) { extraButton($0) }
++            customiseButton
++        }
++        .padding(.vertical, Self.inset)
++        .frame(width: Self.height)
++        .board(in: RoundedRectangle.bar)
++        .accessibilityElement(children: .contain)
++        .accessibilityLabel(Text("Tools"))
++        .accessibilityIdentifier("editor.tools.tray")
++        .overlay(alignment: shapesAfter ? Alignment.trailing : Alignment.leading) {
++            Group {
++                if toolbox.shape != nil { ShapeStrip(session: session, toolbox: toolbox, axis: .vertical).transition(.opacity) }
++            }
++            // Beside the column, on the page's side of it.
++            .alignmentGuide(shapesAfter ? HorizontalAlignment.trailing : HorizontalAlignment.leading) {
++                shapesAfter ? $0[.leading] - Space.x2 : $0[.trailing] + Space.x2
++            }
+         }
+         .animation(Motion.adaptive(Motion.standard, reduceMotion: reduceMotion), value: toolbox.shape == nil)
+     }
+ 
++    private var sideRule: some View {
++        Rectangle().fill(Color.hairline).frame(width: 24, height: 1).padding(.vertical, Space.x2)
++    }
++
++    /// The handle the tray is moved by. A tap does nothing; it must be held before it lifts the tray.
++    private var grip: some View {
++        Image(systemName: "line.3.horizontal")
++            .font(.system(size: 14, weight: .semibold))
++            .rotationEffect(isColumn ? Angle.zero : Angle.degrees(90))
++            .foregroundStyle(Color.secondary)
++            .frame(width: isColumn ? Self.button : Self.gripDepth, height: isColumn ? Self.gripDepth : Self.button)
++            .contentShape(Rectangle())
++            .gesture(gripGesture)
++            .onChange(of: gripping) { _, held in
++                // The hold was taken away (a sheet came up, say) without a drop: the tray goes back.
++                if !held, lifted {
++                    lifted = false
++                    onGrip?(.cancelled)
++                }
++            }
++            .accessibilityElement()
++            .accessibilityLabel(Text("Move Tools"))
++            .accessibilityHint(Text("Touch and hold, then drag towards an edge of the screen"))
++            .accessibilityIdentifier("editor.tools.grip")
++    }
++
++    private var gripGesture: some Gesture {
++        LongPressGesture(minimumDuration: TrayDock.holdToLift)
++            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(TrayDock.space)))
++            .updating($gripping) { value, state, _ in
++                if case .second(true, _) = value { state = true }
++            }
++            .onChanged { value in
++                guard case .second(true, let drag) = value else { return }
++                if !lifted {
++                    lifted = true
++                    onGrip?(.lifted)
++                }
++                if let drag { onGrip?(.moved(drag.location)) }
++            }
++            .onEnded { value in
++                let wasLifted = lifted
++                lifted = false
++                if case .second(true, let drag?) = value {
++                    onGrip?(.dropped(drag.location))
++                } else if wasLifted {
++                    onGrip?(.cancelled)
++                }
++            }
++    }
++
+     /// The pens fade out at an end they run on past.
+     private func edgeFade(_ scrolls: Bool, axis: Axis = .horizontal) -> some View {
+         let across = axis == .horizontal
+@@ -153,7 +256,7 @@ struct ToolTray: View {
+                     }
+                     if !toolbox.shelf.isFull {
+                         Button(action: addPen) { Label("New Pen", systemImage: "plus") }
+-                            .buttonStyle(NewPenButtonStyle(turned: vertical))
++                            .buttonStyle(NewPenButtonStyle(turned: isColumn))
+                             .accessibilityHint(Text("Adds a pen like the one in hand, in another colour"))
+                             .accessibilityIdentifier("editor.tools.add")
+                     }
+@@ -163,7 +266,7 @@ struct ToolTray: View {
+             .scrollIndicators(.hidden)
+             .onScrollGeometryChange(for: Edge.Set.self) { geometry in
+                 // A tray with no width yet has no edges to report. The column and the band's row always have their room.
+-                guard room > 0 || inBand || vertical else { return [] }
++                guard room > 0 || inBand || isColumn else { return [] }
+                 if axis == .vertical {
+                     let y = geometry.contentOffset.y, end = geometry.contentSize.height - geometry.containerSize.height
+                     return (y > 1 ? Edge.Set.top : []).union(y < end - 1 ? .bottom : [])
+@@ -188,7 +291,7 @@ struct ToolTray: View {
+         return Button { if inHand { editing = pen.id } else { take(.pen(pen.id), named: name) } } label: {
+             ToolSwatch(preset: pen, inUse: inHand, onDark: session.inkIsLight, turned: session.paperIsNight)
+         }
+-        .buttonStyle(ToolSwatchButtonStyle(turned: vertical))
++        .buttonStyle(ToolSwatchButtonStyle(turned: isColumn))
+         .panel("Pen Options", isPresented: Binding(get: { editing == pen.id }, set: { if !$0, editing == pen.id { editing = nil } })) {
+             ScrollView { PenOptions(id: pen.id, toolbox: toolbox, onDark: session.inkIsLight, turned: session.paperIsNight) { remove(pen) } }
+                 .scrollBounceBehavior(.basedOnSize)
+@@ -200,8 +303,8 @@ struct ToolTray: View {
+         .accessibilityAddTraits(inHand ? .isSelected : [])
+         .accessibilityActions {
+             Button("Change Pen") { change(pen) }
+-            if index > 0 { Button(vertical ? "Move Up" : "Move Left") { toolbox.shelf.move(pen.id, by: -1) } }
+-            if index < count - 1 { Button(vertical ? "Move Down" : "Move Right") { toolbox.shelf.move(pen.id, by: 1) } }
++            if index > 0 { Button(isColumn ? "Move Up" : "Move Left") { toolbox.shelf.move(pen.id, by: -1) } }
++            if index < count - 1 { Button(isColumn ? "Move Down" : "Move Right") { toolbox.shelf.move(pen.id, by: 1) } }
+             if count > 1 { Button("Remove") { remove(pen) } }
+         }
+         .accessibilityShowsLargeContentViewer { Label(name, systemImage: pen.symbol) }
+diff --git a/OwlLuna/Editor/TrayDock.swift b/OwlLuna/Editor/TrayDock.swift
+new file mode 100644
+index 0000000..b38c144
+--- /dev/null
++++ b/OwlLuna/Editor/TrayDock.swift
+@@ -0,0 +1,60 @@
++import SwiftUI
++
++/// Where the tool tray stands: along the foot, along the top, or down either side of the editor.
++/// It is moved by holding its grip until it lifts, then dragging it towards an edge; it snaps to the nearest one.
++enum TrayDock: String, CaseIterable {
++    case bottom, top, leading, trailing
++
++    /// Where the choice is kept between launches.
++    static let storageKey = "toolTrayDock"
++    /// The space the tray is dragged in: the editor's page stack.
++    static let space = "toolTrayRoom"
++    /// How long the grip must be held before the tray lifts, so a tap or a brush of the hand never moves it.
++    static let holdToLift: Double = 0.35
++
++    /// Down a side, the tray is a column.
++    var isSide: Bool { self == .leading || self == .trailing }
++
++    var alignment: Alignment {
++        switch self {
++        case .bottom: .bottom
++        case .top: .top
++        case .leading: .leading
++        case .trailing: .trailing
++        }
++    }
++
++    /// The edge of a pane of `size` nearest to `point`.
++    static func nearest(to point: CGPoint, in size: CGSize, rightToLeft: Bool) -> TrayDock {
++        guard size.width > 0, size.height > 0 else { return .bottom }
++        let left: TrayDock = rightToLeft ? .trailing : .leading
++        let right: TrayDock = rightToLeft ? .leading : .trailing
++        let distances: [(TrayDock, CGFloat)] = [
++            (left, point.x),
++            (right, size.width - point.x),
++            (.top, point.y),
++            (.bottom, size.height - point.y),
++        ]
++        return distances.min { $0.1 < $1.1 }?.0 ?? .bottom
++    }
++}
++
++/// What the tray's grip reports as it is held and dragged. Points are in the `TrayDock.space` coordinate space.
++enum TrayGrip {
++    /// Held long enough: the tray is lifted.
++    case lifted
++    /// Carried to here.
++    case moved(CGPoint)
++    /// Let go here.
++    case dropped(CGPoint)
++    /// The hold ended without a drop.
++    case cancelled
++}
++
++/// The tray while it is being carried: where the finger took it up and where the finger is now.
++struct TrayCarry: Equatable {
++    var start: CGPoint
++    var now: CGPoint
++
++    var offset: CGSize { CGSize(width: now.x - start.x, height: now.y - start.y) }
++}
