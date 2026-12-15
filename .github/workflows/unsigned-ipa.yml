@@ -4,6 +4,9 @@ name: Unsigned IPA
 # that you sign yourself in FlareStore. Nothing here needs secrets or an Apple account.
 
 on:
+  # A push to the movable-toolbar branch builds it with the defaults below.
+  push:
+    branches: [movable-toolbar]
   workflow_dispatch:
     inputs:
       ref:
@@ -33,17 +36,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: owaisazmal/OwlLuna
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || 'main' }}
 
       # After the official checkout, which cleans the workspace, so this folder survives.
       - name: Check out this repo's patches
-        if: ${{ inputs.movable_toolbar }}
+        if: ${{ github.event_name == 'push' || inputs.movable_toolbar }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: .owlluna-ipa
 
       - name: Apply the movable toolbar patch
-        if: ${{ inputs.movable_toolbar }}
+        if: ${{ github.event_name == 'push' || inputs.movable_toolbar }}
         run: |
           git apply --check .owlluna-ipa/patches/movable-toolbar.patch || {
             echo "::error::The movable toolbar patch doesn't fit this version of OwlLuna. Build ref 0e785a4, or untick movable_toolbar."
@@ -84,7 +87,7 @@ jobs:
 
       - name: Turn the archive into an IPA
         env:
-          KEEP_WIDGETS: ${{ inputs.keep_widgets }}
+          KEEP_WIDGETS: ${{ github.event_name == 'push' || inputs.keep_widgets }}
         run: |
           set -euo pipefail
           src="$RUNNER_TEMP/OwlLuna.xcarchive/Products/Applications/OwlLuna.app"
@@ -105,7 +108,7 @@ jobs:
           build=$(plist CFBundleVersion "$app/Info.plist")
           sha=$(git rev-parse --short HEAD)
           name="OwlLuna-$version-build-$build-$sha-unsigned"
-          if [ "${{ inputs.movable_toolbar }}" = "true" ]; then name="$name-movable-toolbar"; fi
+          if [ "${{ github.event_name == 'push' || inputs.movable_toolbar }}" = "true" ]; then name="$name-movable-toolbar"; fi
 
           (cd "$work" && zip -qry -X "$RUNNER_TEMP/$name.ipa" Payload)
           echo "IPA_NAME=$name" >> "$GITHUB_ENV"
@@ -114,7 +117,7 @@ jobs:
             echo "### $name.ipa"
             echo "| | |"
             echo "|---|---|"
-            echo "| Source | owaisazmal/OwlLuna @ \`$sha\` (${{ inputs.ref }}) |"
+            echo "| Source | owaisazmal/OwlLuna @ \`$sha\` (${{ inputs.ref || 'main' }}) |"
             echo "| Version | $version (build $build) |"
             echo "| Bundle ID | $(plist CFBundleIdentifier "$app/Info.plist") |"
             echo "| Minimum iPadOS | $(plist MinimumOSVersion "$app/Info.plist") |"
