@@ -1095,10 +1095,10 @@ index cad343d..a950d77 100644
      /// Pictures, stickers, text and links sit above the paper and below the canvas, back to front. Study tape sits
 diff --git a/OwlLuna/Canvas/WordGuess.swift b/OwlLuna/Canvas/WordGuess.swift
 new file mode 100644
-index 0000000..3547a55
+index 0000000..1436903
 --- /dev/null
 +++ b/OwlLuna/Canvas/WordGuess.swift
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,338 @@
 +import UIKit
 +
 +/// What the Writing Aids make of one handwritten word.
@@ -1414,11 +1414,20 @@ index 0000000..3547a55
 +        for variant in profile.nearby(core) where isWord(variant, checker: checker) { candidates.insert(variant) }
 +        guard !candidates.isEmpty else { return .unsure([]) }
 +
-+        let ranked = candidates.map { candidate -> (word: String, score: Double) in
++        struct Ranked {
++            var word: String
++            var score: Double
++        }
++        var ranked: [Ranked] = []
++        for candidate in candidates {
 +            var score = profile.distance(from: core, to: candidate)
 +            if agree.contains(candidate) { score -= 0.2 }
-+            return (candidate, score)
-+        }.sorted { $0.score < $1.score || ($0.score == $1.score && $0.word < $1.word) }
++            ranked.append(Ranked(word: candidate, score: score))
++        }
++        ranked.sort { (a: Ranked, b: Ranked) -> Bool in
++            if a.score != b.score { return a.score < b.score }
++            return a.word < b.word
++        }
 +
 +        let best = ranked[0]
 +        let margin = ranked.count > 1 ? ranked[1].score - best.score : 1
