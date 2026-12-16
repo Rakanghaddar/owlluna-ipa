@@ -1095,7 +1095,7 @@ index cad343d..a950d77 100644
      /// Pictures, stickers, text and links sit above the paper and below the canvas, back to front. Study tape sits
 diff --git a/OwlLuna/Canvas/WordGuess.swift b/OwlLuna/Canvas/WordGuess.swift
 new file mode 100644
-index 0000000..1153a27
+index 0000000..3547a55
 --- /dev/null
 +++ b/OwlLuna/Canvas/WordGuess.swift
 @@ -0,0 +1,329 @@
@@ -1422,7 +1422,7 @@ index 0000000..1153a27
 +
 +        let best = ranked[0]
 +        let margin = ranked.count > 1 ? ranked[1].score - best.score : 1
-+        if best.score <= 0.7, margin >= 0.35, top.confidence >= 0.3 {
++        if best.score <= 0.85, margin >= 0.35, top.confidence >= 0.3 {
 +            return .sure(text: whole(best.word), fixed: true)
 +        }
 +        return .unsure(ranked.prefix(4).map { cased($0.word, like: core) })
